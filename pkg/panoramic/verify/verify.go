@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,7 +36,7 @@ type ProofCertificate struct {
 type TheoremResult struct {
 	File          string   `json:"file"`
 	Path          string   `json:"path"`
-	Expected      string   `json:"expected"`
+	Expected      any      `json:"expected"`
 	Verdicts      []string `json:"verdicts"`
 	Passed        bool     `json:"passed"`
 	SourceSHA256  string   `json:"source_sha256"`
@@ -52,8 +53,18 @@ type Z3Options struct {
 	RunCmd   func(name string, args ...string) (stdout, stderr string, err error)
 }
 
-var verdictLineRe = regexp.MustCompile(`^(sat|unsat|unknown)$`)
-var expectRe = regexp.MustCompile(`(?im)^\s*;.*expect(?:ing)?:\s*(sat|unsat)\b`)
+var (
+	verdictLineRe   = regexp.MustCompile(`^(sat|unsat|unknown)$`)
+	expectSingleRe  = regexp.MustCompile(`(?im)^\s*;.*\bexpect(?:ed(?:\s+verdict)?|ing)?:\s*(sat|unsat)\b`)
+	expectListRe    = regexp.MustCompile(`(?im)^\s*;.*\bexpected\s+verdicts?:\s*([satun,\s]+)$`)
+	expectSeqThenRe = regexp.MustCompile(`(?im)^\s*;.*\bexpected\s+results?:\s*(sat|unsat)\s*,\s*then\s+([a-z0-9]+)\s+(sat|unsat)\b`)
+)
+
+var numberWords = map[string]int{
+	"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+	"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+	"eleven": 11, "twelve": 12,
+}
 
 // VerifyZ3 executes Z3 against all *.smt2 files in ProofDir and produces a panoramic.proof.v1 certificate.
 func VerifyZ3(opts Z3Options) (ProofCertificate, error) {
@@ -119,9 +130,9 @@ func VerifyZ3(opts Z3Options) (ProofCertificate, error) {
 		}
 		cert.ProofSourcesSHA256[base] = hexSum
 
-		expected := parseExpectedVerdict(string(raw))
+		expectedList, isList := parseExpectedVerdicts(string(raw))
 		start := opts.Now()
-		stdout, stderr, runErr := opts.RunCmd("z3", f)
+		stdout, stderr, runErr := opts.RunCmd("z3", "-smt2", f)
 		elapsedMs := float64(opts.Now().Sub(start).Microseconds()) / 1000.0
 		if elapsedMs < 0 {
 			elapsedMs = 0
@@ -132,7 +143,17 @@ func VerifyZ3(opts Z3Options) (ProofCertificate, error) {
 		if len(verdicts) == 0 {
 			verdicts = []string{"unknown"}
 		}
-		passed := runErr == nil && allMatch(verdicts, expected)
+
+		var passed bool
+		var expectedField any
+		if isList {
+			expectedField = expectedList
+			passed = runErr == nil && equalSlice(verdicts, expectedList)
+		} else {
+			expectedField = expectedList[0]
+			passed = runErr == nil && allMatch(verdicts, expectedList[0])
+		}
+
 		if passed {
 			cert.ProvedCount++
 		} else {
@@ -142,7 +163,7 @@ func VerifyZ3(opts Z3Options) (ProofCertificate, error) {
 		cert.Theorems = append(cert.Theorems, TheoremResult{
 			File:          base,
 			Path:          filepath.ToSlash(rel),
-			Expected:      expected,
+			Expected:      expectedField,
 			Verdicts:      verdicts,
 			Passed:        passed,
 			SourceSHA256:  hexSum,
@@ -163,11 +184,43 @@ func VerifyZ3(opts Z3Options) (ProofCertificate, error) {
 	return cert, nil
 }
 
-func parseExpectedVerdict(src string) string {
-	if m := expectRe.FindStringSubmatch(src); len(m) == 2 {
-		return strings.ToLower(m[1])
+func parseExpectedVerdicts(src string) ([]string, bool) {
+	if m := expectListRe.FindStringSubmatch(src); len(m) == 2 {
+		var list []string
+		for _, tok := range strings.Split(m[1], ",") {
+			v := strings.ToLower(strings.TrimSpace(tok))
+			if v == "sat" || v == "unsat" {
+				list = append(list, v)
+			}
+		}
+		if len(list) > 0 {
+			return list, len(list) > 1
+		}
 	}
-	return "unsat"
+	if m := expectSeqThenRe.FindStringSubmatch(src); len(m) == 4 {
+		first := strings.ToLower(m[1])
+		countTok := strings.ToLower(m[2])
+		rest := strings.ToLower(m[3])
+		n, ok := numberWords[countTok]
+		if !ok {
+			if parsed, err := strconv.Atoi(countTok); err == nil && parsed > 0 {
+				n = parsed
+				ok = true
+			}
+		}
+		if ok {
+			list := make([]string, 0, 1+n)
+			list = append(list, first)
+			for i := 0; i < n; i++ {
+				list = append(list, rest)
+			}
+			return list, true
+		}
+	}
+	if m := expectSingleRe.FindStringSubmatch(src); len(m) == 2 {
+		return []string{strings.ToLower(m[1])}, false
+	}
+	return []string{"unsat"}, false
 }
 
 func extractVerdicts(stdout string) []string {
@@ -193,22 +246,39 @@ func allMatch(verdicts []string, expected string) bool {
 	return true
 }
 
-// DiagramReport summarizes D2 diagram compilation or drift checking.
+func equalSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// DiagramReport summarizes D2 and Graphviz DOT diagram compilation or drift checking.
 type DiagramReport struct {
 	Checked int      `json:"checked"`
 	Stale   []string `json:"stale,omitempty"`
 	Built   []string `json:"built,omitempty"`
 }
 
-// VerifyDiagrams checks or builds *.d2 diagrams using the converged layout flags.
+// VerifyDiagrams checks or builds *.d2 and *.dot diagrams using the converged layout flags.
 func VerifyDiagrams(dir, outDir string, checkOnly bool) (DiagramReport, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "*.d2"))
+	d2Files, err := filepath.Glob(filepath.Join(dir, "*.d2"))
 	if err != nil {
 		return DiagramReport{}, err
 	}
-	sort.Strings(files)
-	if len(files) == 0 {
-		return DiagramReport{}, fmt.Errorf("no .d2 files found in %s", dir)
+	dotFiles, err := filepath.Glob(filepath.Join(dir, "*.dot"))
+	if err != nil {
+		return DiagramReport{}, err
+	}
+	sort.Strings(d2Files)
+	sort.Strings(dotFiles)
+	if len(d2Files) == 0 && len(dotFiles) == 0 {
+		return DiagramReport{}, fmt.Errorf("no .d2 or .dot files found in %s", dir)
 	}
 	if outDir == "" {
 		outDir = filepath.Join(dir, "svg")
@@ -220,38 +290,53 @@ func VerifyDiagrams(dir, outDir string, checkOnly bool) (DiagramReport, error) {
 	}
 
 	var report DiagramReport
-	for _, src := range files {
+	compile := func(src, ext, tool string, buildArgs func(src, dst string) []string) error {
 		report.Checked++
-		name := strings.TrimSuffix(filepath.Base(src), ".d2") + ".svg"
+		name := strings.TrimSuffix(filepath.Base(src), ext) + ".svg"
 		target := filepath.Join(outDir, name)
 		if checkOnly {
-			tmpDir, tmpErr := os.MkdirTemp("", "panoramic-d2-*")
+			tmpDir, tmpErr := os.MkdirTemp("", "panoramic-diagrams-*")
 			if tmpErr != nil {
-				return report, tmpErr
+				return tmpErr
 			}
 			tmpOut := filepath.Join(tmpDir, name)
-			_, stderr, runErr := defaultRunCmd("d2", "--layout=elk", "--theme=0", "--dark-theme=200", "--pad=24", src, tmpOut)
+			_, stderr, runErr := defaultRunCmd(tool, buildArgs(src, tmpOut)...)
 			if runErr != nil {
 				_ = os.RemoveAll(tmpDir)
-				return report, fmt.Errorf("d2 %s: %w (%s)", src, runErr, strings.TrimSpace(stderr))
+				return fmt.Errorf("%s %s: %w (%s)", tool, src, runErr, strings.TrimSpace(stderr))
 			}
 			want, wErr := os.ReadFile(tmpOut)
 			_ = os.RemoveAll(tmpDir)
 			if wErr != nil {
-				return report, wErr
+				return wErr
 			}
 			got, gErr := os.ReadFile(target)
 			if gErr != nil || !bytes.Equal(want, got) {
 				report.Stale = append(report.Stale, target)
 			}
-			continue
+			return nil
 		}
-
-		_, stderr, runErr := defaultRunCmd("d2", "--layout=elk", "--theme=0", "--dark-theme=200", "--pad=24", src, target)
+		_, stderr, runErr := defaultRunCmd(tool, buildArgs(src, target)...)
 		if runErr != nil {
-			return report, fmt.Errorf("d2 %s: %w (%s)", src, runErr, strings.TrimSpace(stderr))
+			return fmt.Errorf("%s %s: %w (%s)", tool, src, runErr, strings.TrimSpace(stderr))
 		}
 		report.Built = append(report.Built, target)
+		return nil
+	}
+
+	for _, src := range d2Files {
+		if err := compile(src, ".d2", "d2", func(s, d string) []string {
+			return []string{"--layout=elk", "--theme=0", "--dark-theme=200", "--pad=24", s, d}
+		}); err != nil {
+			return report, err
+		}
+	}
+	for _, src := range dotFiles {
+		if err := compile(src, ".dot", "dot", func(s, d string) []string {
+			return []string{"-Tsvg", s, "-o", d}
+		}); err != nil {
+			return report, err
+		}
 	}
 
 	if checkOnly && len(report.Stale) > 0 {

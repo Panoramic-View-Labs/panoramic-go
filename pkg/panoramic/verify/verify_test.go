@@ -17,10 +17,13 @@ func TestVerifyZ3WithMockRunner(t *testing.T) {
 	if err := os.MkdirAll(proofDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(proofDir, "01_model.smt2"), []byte("; expect: sat\n(check-sat)\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(proofDir, "01_model.smt2"), []byte("; Expected verdict: sat\n(check-sat)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(proofDir, "02_safety.smt2"), []byte("; expecting unsat\n(check-sat)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proofDir, "03_seq.smt2"), []byte("; Expected results: sat, then two unsat queries.\n(check-sat)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -39,10 +42,14 @@ func TestVerifyZ3WithMockRunner(t *testing.T) {
 				if args[0] == "--version" {
 					return "Z3 version 4.13.0", "", nil
 				}
-				if filepath.Base(args[0]) == "01_model.smt2" {
+				switch filepath.Base(args[len(args)-1]) {
+				case "01_model.smt2":
 					return "sat\n", "", nil
+				case "03_seq.smt2":
+					return "sat\nunsat\nunsat\n", "", nil
+				default:
+					return "unsat\n", "", nil
 				}
-				return "unsat\n", "", nil
 			case "git":
 				return "abc1234\n", "", nil
 			default:
@@ -53,7 +60,7 @@ func TestVerifyZ3WithMockRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyZ3 failed: %v", err)
 	}
-	if cert.Status != "PROVED" || cert.ProvedCount != 2 || cert.TotalCount != 2 {
+	if cert.Status != "PROVED" || cert.ProvedCount != 3 || cert.TotalCount != 3 {
 		t.Fatalf("unexpected cert: %#v", cert)
 	}
 }
