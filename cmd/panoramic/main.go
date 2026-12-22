@@ -188,6 +188,7 @@ func runIngestPG(args []string) error {
 	db := fs.String("db", "", "PostgreSQL connection string or database name")
 	dryRun := fs.Bool("dry-run", false, "Print generated SQL instead of executing via psql")
 	otlpMode := fs.Bool("otlp", false, "Project OTLP resourceSpans JSON/JSONL into panoramic.event.v1 before ingesting")
+	pairSpans := fs.Bool("pair-spans", true, "Pair completed ingress OTLP spans into matching egress/error/interrupt exit events when -otlp is set")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -203,7 +204,11 @@ func runIngestPG(args []string) error {
 	}
 	if *otlpMode {
 		var buf bytes.Buffer
-		if _, err := otlpproject.WriteJSONL(r, &buf, time.Now().UTC()); err != nil {
+		opts := otlpproject.Options{
+			SynthesizeJourney:  true,
+			PairCompletedSpans: *pairSpans,
+		}
+		if _, err := otlpproject.WriteJSONLWithOptions(r, &buf, time.Now().UTC(), opts); err != nil {
 			return err
 		}
 		r = &buf
@@ -234,6 +239,7 @@ func runOTelProject(args []string) error {
 	fs := flag.NewFlagSet("otel-project", flag.ContinueOnError)
 	file := fs.String("file", "", "OTLP resourceSpans JSON/JSONL input file (defaults to stdin)")
 	out := fs.String("out", "", "panoramic.event.v1 JSONL output path (defaults to stdout)")
+	pairSpans := fs.Bool("pair-spans", false, "Pair completed ingress spans into ingress + egress/error/interrupt boundary events")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -261,7 +267,10 @@ func runOTelProject(args []string) error {
 		w = f
 	}
 
-	_, err := otlpproject.WriteJSONL(r, w, time.Now().UTC())
+	_, err := otlpproject.WriteJSONLWithOptions(r, w, time.Now().UTC(), otlpproject.Options{
+		SynthesizeJourney:  true,
+		PairCompletedSpans: *pairSpans,
+	})
 	return err
 }
 

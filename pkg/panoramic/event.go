@@ -21,11 +21,25 @@ type Service struct {
 	Revision    *string `json:"revision,omitempty"`
 }
 
-// Boundary describes a paired ingress/egress/handoff/gate/checkpoint/error seam.
+// Boundary describes a paired ingress/egress/handoff/gate/checkpoint/interrupt/error seam.
 type Boundary struct {
 	PairID *string `json:"pair_id,omitempty"`
 	Role   string  `json:"role"`
 	URI    *string `json:"uri,omitempty"`
+}
+
+// Interrupt captures controlled pause/yield/cancellation without labeling as a fault.
+type Interrupt struct {
+	Kind   string  `json:"kind"`
+	Signal *string `json:"signal,omitempty"`
+	Reason *string `json:"reason,omitempty"`
+}
+
+// Exception captures an unexpected error/panic class and normalized signature.
+type Exception struct {
+	Type      string  `json:"type"`
+	Signature *string `json:"signature,omitempty"`
+	Category  *string `json:"category,omitempty"`
 }
 
 // Gate captures a decision gate and its disposition.
@@ -86,6 +100,8 @@ type Event struct {
 	Outcome         string         `json:"outcome"`
 	ErrorCode       *string        `json:"error_code,omitempty"`
 	Boundary        *Boundary      `json:"boundary,omitempty"`
+	Interrupt       *Interrupt     `json:"interrupt,omitempty"`
+	Exception       *Exception     `json:"exception,omitempty"`
 	Gate            *Gate          `json:"gate,omitempty"`
 	Timing          *Timing        `json:"timing,omitempty"`
 	Service         Service        `json:"service"`
@@ -147,10 +163,25 @@ func (e Event) Validate() error {
 			semconv.PanoramicBoundaryRoleHandoff,
 			semconv.PanoramicBoundaryRoleGate,
 			semconv.PanoramicBoundaryRoleCheckpoint,
+			semconv.PanoramicBoundaryRoleInterrupt,
 			semconv.PanoramicBoundaryRoleError:
 		default:
 			errs = append(errs, "boundary.role is invalid")
 		}
+	}
+	if e.Interrupt != nil {
+		switch e.Interrupt.Kind {
+		case semconv.PanoramicInterruptKindSignal,
+			semconv.PanoramicInterruptKindTimeout,
+			semconv.PanoramicInterruptKindBackpressure,
+			semconv.PanoramicInterruptKindHumanCancel,
+			semconv.PanoramicInterruptKindGateHold:
+		default:
+			errs = append(errs, "interrupt.kind is invalid")
+		}
+	}
+	if e.Exception != nil && strings.TrimSpace(e.Exception.Type) == "" {
+		errs = append(errs, "exception.type is required when exception is present")
 	}
 	if e.Gate != nil {
 		if strings.TrimSpace(e.Gate.GateID) == "" {

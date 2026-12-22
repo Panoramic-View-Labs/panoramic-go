@@ -27,6 +27,9 @@ const (
 	PanoramicBoundaryPairID      = "panoramic.boundary.pair_id"
 	PanoramicBoundaryRole        = "panoramic.boundary.role"
 	PanoramicBoundaryURI         = "panoramic.boundary.uri"
+	PanoramicInterruptKind       = "panoramic.interrupt.kind"
+	PanoramicExceptionType       = "panoramic.exception.type"
+	PanoramicExceptionSignature  = "panoramic.exception.signature"
 	PanoramicGateID              = "panoramic.gate.id"
 	PanoramicGateRouteID         = "panoramic.gate.route_id"
 	PanoramicGateDecision        = "panoramic.gate.decision"
@@ -44,29 +47,38 @@ const (
 	PanoramicCodeFilepath        = "panoramic.code.filepath"
 	PanoramicCodeLineno          = "panoramic.code.lineno"
 	PanoramicCodeFunction        = "panoramic.code.function"
+	PanoramicCausalSeq           = "panoramic.causal.seq"
+	PanoramicTransitionFromState = "panoramic.transition.from_state"
+	PanoramicTransitionToState   = "panoramic.transition.to_state"
+	PanoramicTransitionSeam      = "panoramic.transition.seam"
 )
 
 var MetricSafeAttributes = map[string]bool{
-	PanoramicWorkflowID:      true,
-	PanoramicFlowID:          true,
-	PanoramicSurfaceFlowID:   true,
-	PanoramicContractVersion: true,
-	PanoramicCohort:          true,
-	PanoramicActorKind:       true,
-	PanoramicTrigger:         true,
-	PanoramicFixtureKey:      true,
-	PanoramicCheckpointID:    true,
-	PanoramicStage:           true,
-	PanoramicComponent:       true,
-	PanoramicSurface:         true,
-	PanoramicOutcome:         true,
-	PanoramicBoundaryRole:    true,
-	PanoramicGateID:          true,
-	PanoramicGateRouteID:     true,
-	PanoramicGateDecision:    true,
-	PanoramicGateDisposition: true,
-	PanoramicGateReasonCode:  true,
-	PanoramicGateOwner:       true,
+	PanoramicWorkflowID:          true,
+	PanoramicFlowID:              true,
+	PanoramicSurfaceFlowID:       true,
+	PanoramicContractVersion:     true,
+	PanoramicCohort:              true,
+	PanoramicActorKind:           true,
+	PanoramicTrigger:             true,
+	PanoramicFixtureKey:          true,
+	PanoramicCheckpointID:        true,
+	PanoramicStage:               true,
+	PanoramicComponent:           true,
+	PanoramicSurface:             true,
+	PanoramicOutcome:             true,
+	PanoramicBoundaryRole:        true,
+	PanoramicInterruptKind:       true,
+	PanoramicExceptionType:       true,
+	PanoramicGateID:              true,
+	PanoramicGateRouteID:         true,
+	PanoramicGateDecision:        true,
+	PanoramicGateDisposition:     true,
+	PanoramicGateReasonCode:      true,
+	PanoramicGateOwner:           true,
+	PanoramicTransitionFromState: true,
+	PanoramicTransitionToState:   true,
+	PanoramicTransitionSeam:      true,
 }
 
 const (
@@ -80,7 +92,16 @@ const (
 	PanoramicBoundaryRoleHandoff    = "handoff"
 	PanoramicBoundaryRoleGate       = "gate"
 	PanoramicBoundaryRoleCheckpoint = "checkpoint"
+	PanoramicBoundaryRoleInterrupt  = "interrupt"
 	PanoramicBoundaryRoleError      = "error"
+)
+
+const (
+	PanoramicInterruptKindSignal       = "signal"
+	PanoramicInterruptKindTimeout      = "timeout"
+	PanoramicInterruptKindBackpressure = "backpressure"
+	PanoramicInterruptKindHumanCancel  = "human_cancel"
+	PanoramicInterruptKindGateHold     = "gate_hold"
 )
 
 const (

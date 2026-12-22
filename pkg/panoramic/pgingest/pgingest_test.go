@@ -29,3 +29,23 @@ func TestBuildSQLFromJSONL(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSQLUpdatesTerminalRunAndInterruptFields(t *testing.T) {
+	jsonl := `{"schema_version":"panoramic.event.v1","observation_id":"obs-int-1","observed_at":"2026-12-22T17:01:00Z","journey_id":"j-1","run_id":"r-int","workflow_id":"wf","flow_id":"wf.v1","cohort":"operational","checkpoint_id":"worker.stop","outcome":"held","boundary":{"pair_id":"pair-int","role":"interrupt","uri":"job://worker/stop"},"interrupt":{"kind":"signal","signal":"SIGTERM"},"exception":{"type":"ActiveJob::Interrupted","signature":"Worker:SIGTERM"},"timing":{"duration_ms":42.5},"service":{"name":"svc"}}` + "\n"
+
+	sql, count, err := pgingest.BuildSQL(strings.NewReader(jsonl))
+	if err != nil || count != 1 {
+		t.Fatalf("BuildSQL failed count=%d err=%v", count, err)
+	}
+	for _, want := range []string{
+		"ON CONFLICT (run_id) DO UPDATE SET status = EXCLUDED.status",
+		"'interrupted'",
+		"'ActiveJob::Interrupted'",
+		"'Worker:SIGTERM'",
+		"'signal'",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("expected %q in SQL:\n%s", want, sql)
+		}
+	}
+}

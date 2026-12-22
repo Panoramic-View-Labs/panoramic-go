@@ -40,34 +40,75 @@ func BuildSQL(r io.Reader) (string, int, error) {
 		wfCtxJSON := marshalMap(ev.WorkflowContext)
 		locJSON := marshalAny(ev.CodeLocation)
 
-		// Ensure parent run exists idempotently.
-		sb.WriteString(fmt.Sprintf(
-			"INSERT INTO panoramic.runs (run_id, journey_id, correlation_id, parent_run_id, baseline_run_id, workflow_id, flow_id, surface_flow_id, cohort, intent_id, actor_kind, trigger, fixture_key, service_name, code_revision, started_at) "+
-				"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz) "+
-				"ON CONFLICT (run_id) DO NOTHING;\n",
-			sqlText(ev.RunID),
-			sqlText(ev.JourneyID),
-			sqlNullText(ev.CorrelationID),
-			sqlNullText(ev.ParentRunID),
-			sqlNullText(ev.BaselineRunID),
-			sqlText(ev.WorkflowID),
-			sqlText(ev.FlowID),
-			sqlNullText(ev.SurfaceFlowID),
-			sqlText(ev.Cohort),
-			sqlNullText(ev.IntentID),
-			sqlNullText(ev.ActorKind),
-			sqlNullText(ev.Trigger),
-			sqlNullText(ev.FixtureKey),
-			sqlText(ev.Service.Name),
-			sqlNullText(ev.Service.Revision),
-			sqlText(ev.ObservedAt),
-		))
+		// Ensure parent run exists and transition terminal status on exit boundaries.
+		runStatus, completedAt := deriveRunTerminalState(ev)
+		var pathDur *float64
+		if completedAt != nil && ev.Timing != nil {
+			pathDur = ev.Timing.DurationMs
+		}
+		if completedAt != nil {
+			sb.WriteString(fmt.Sprintf(
+				"INSERT INTO panoramic.runs (run_id, journey_id, correlation_id, parent_run_id, baseline_run_id, workflow_id, flow_id, surface_flow_id, cohort, intent_id, actor_kind, trigger, fixture_key, service_name, code_revision, status, started_at, completed_at, path_duration_ms) "+
+					"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz, %s::timestamptz, %s) "+
+					"ON CONFLICT (run_id) DO UPDATE SET status = EXCLUDED.status, completed_at = COALESCE(panoramic.runs.completed_at, EXCLUDED.completed_at), path_duration_ms = COALESCE(panoramic.runs.path_duration_ms, EXCLUDED.path_duration_ms);\n",
+				sqlText(ev.RunID),
+				sqlText(ev.JourneyID),
+				sqlNullText(ev.CorrelationID),
+				sqlNullText(ev.ParentRunID),
+				sqlNullText(ev.BaselineRunID),
+				sqlText(ev.WorkflowID),
+				sqlText(ev.FlowID),
+				sqlNullText(ev.SurfaceFlowID),
+				sqlText(ev.Cohort),
+				sqlNullText(ev.IntentID),
+				sqlNullText(ev.ActorKind),
+				sqlNullText(ev.Trigger),
+				sqlNullText(ev.FixtureKey),
+				sqlText(ev.Service.Name),
+				sqlNullText(ev.Service.Revision),
+				sqlText(runStatus),
+				sqlText(ev.ObservedAt),
+				sqlNullText(completedAt),
+				sqlNullFloat(pathDur),
+			))
+		} else {
+			sb.WriteString(fmt.Sprintf(
+				"INSERT INTO panoramic.runs (run_id, journey_id, correlation_id, parent_run_id, baseline_run_id, workflow_id, flow_id, surface_flow_id, cohort, intent_id, actor_kind, trigger, fixture_key, service_name, code_revision, started_at) "+
+					"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz) "+
+					"ON CONFLICT (run_id) DO NOTHING;\n",
+				sqlText(ev.RunID),
+				sqlText(ev.JourneyID),
+				sqlNullText(ev.CorrelationID),
+				sqlNullText(ev.ParentRunID),
+				sqlNullText(ev.BaselineRunID),
+				sqlText(ev.WorkflowID),
+				sqlText(ev.FlowID),
+				sqlNullText(ev.SurfaceFlowID),
+				sqlText(ev.Cohort),
+				sqlNullText(ev.IntentID),
+				sqlNullText(ev.ActorKind),
+				sqlNullText(ev.Trigger),
+				sqlNullText(ev.FixtureKey),
+				sqlText(ev.Service.Name),
+				sqlNullText(ev.Service.Revision),
+				sqlText(ev.ObservedAt),
+			))
+		}
 
 		var bPair, bRole, bURI *string
 		if ev.Boundary != nil {
 			bPair = ev.Boundary.PairID
 			bRole = &ev.Boundary.Role
 			bURI = ev.Boundary.URI
+		}
+		var interruptKind *string
+		if ev.Interrupt != nil {
+			interruptKind = &ev.Interrupt.Kind
+		}
+		var exceptionType, exceptionSig *string
+		if ev.Exception != nil {
+			exceptionType = &ev.Exception.Type
+			exceptionSig = ev.Exception.Signature
 		}
 		var gID, gRoute, gDec, gDisp, gReason, gOwner *string
 		if ev.Gate != nil {
@@ -100,11 +141,12 @@ func BuildSQL(r io.Reader) (string, int, error) {
 			"INSERT INTO panoramic.observations ("+
 				"observation_id, observed_at, journey_id, run_id, correlation_id, workflow_id, flow_id, cohort, "+
 				"checkpoint_id, stage, component, surface, attempt, outcome, error_code, "+
+				"exception_type, exception_signature, interrupt_kind, "+
 				"boundary_pair_id, boundary_role, boundary_uri, "+
 				"gate_id, gate_route_id, gate_decision, gate_disposition, gate_reason_code, gate_owner, "+
 				"duration_ms, queue_wait_ms, time_since_previous_ms, handoff_latency_ms, "+
 				"otel_trace_id, otel_span_id, otel_traceparent, code_location, workflow_context, extensions"+
-				") VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb) "+
+				") VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb) "+
 				"ON CONFLICT (observation_id) DO NOTHING;\n",
 			sqlText(ev.ObservationID),
 			sqlText(ev.ObservedAt),
@@ -121,6 +163,9 @@ func BuildSQL(r io.Reader) (string, int, error) {
 			attempt,
 			sqlText(ev.Outcome),
 			sqlNullText(ev.ErrorCode),
+			sqlNullText(exceptionType),
+			sqlNullText(exceptionSig),
+			sqlNullText(interruptKind),
 			sqlNullText(bPair),
 			sqlNullText(bRole),
 			sqlNullText(bURI),
@@ -148,8 +193,8 @@ func BuildSQL(r io.Reader) (string, int, error) {
 			trigger := derefOr(ev.Trigger, "stream")
 			actor := derefOr(ev.ActorKind, "service")
 			sb.WriteString(fmt.Sprintf(
-				"INSERT INTO panoramic.boundary_events (event_id, observed_at, run_id, journey_id, boundary_pair_id, boundary_role, surface, boundary_uri, trigger, actor_kind, outcome, extensions) "+
-					"VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) "+
+				"INSERT INTO panoramic.boundary_events (event_id, observed_at, run_id, journey_id, boundary_pair_id, boundary_role, surface, boundary_uri, trigger, actor_kind, outcome, interrupt_kind, exception_type, extensions) "+
+					"VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) "+
 					"ON CONFLICT (event_id) DO NOTHING;\n",
 				sqlText(ev.ObservationID),
 				sqlText(ev.ObservedAt),
@@ -162,6 +207,8 @@ func BuildSQL(r io.Reader) (string, int, error) {
 				sqlText(trigger),
 				sqlText(actor),
 				sqlText(ev.Outcome),
+				sqlNullText(interruptKind),
+				sqlNullText(exceptionType),
 				extJSON,
 			))
 		}
@@ -227,4 +274,33 @@ func derefOr(s *string, fallback string) string {
 		return fallback
 	}
 	return *s
+}
+
+func deriveRunTerminalState(ev panoramic.Event) (string, *string) {
+	ts := ev.ObservedAt
+	if ev.Boundary != nil {
+		switch ev.Boundary.Role {
+		case "egress":
+			if ev.Outcome == "error" || ev.Outcome == "failed" {
+				return "failed", &ts
+			}
+			return "completed", &ts
+		case "error":
+			return "failed", &ts
+		case "interrupt":
+			if ev.Interrupt != nil {
+				switch ev.Interrupt.Kind {
+				case "gate_hold":
+					return "held", &ts
+				case "human_cancel":
+					return "canceled", &ts
+				}
+			}
+			return "interrupted", &ts
+		}
+	}
+	if ev.Outcome == "error" || ev.Outcome == "failed" {
+		return "failed", &ts
+	}
+	return "running", nil
 }

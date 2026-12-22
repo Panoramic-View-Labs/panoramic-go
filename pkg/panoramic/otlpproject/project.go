@@ -62,11 +62,25 @@ type anyValue struct {
 	BoolValue   *bool    `json:"boolValue"`
 }
 
+// Options tunes OTLP-to-panoramic.event.v1 projection behavior.
+type Options struct {
+	// PairCompletedSpans emits a matching closing boundary event (egress,
+	// interrupt, or error) for completed ingress spans with distinct start/end timestamps.
+	PairCompletedSpans bool
+	// SynthesizeJourney retains stock error and boundary-tagged spans even when
+	// panoramic.journey.id was not explicitly attached upstream.
+	SynthesizeJourney bool
+}
+
 // Project reads OTLP ExportTraceServiceRequest JSON (either a single JSON object
 // or newline-delimited objects as produced by OTel Collector's file exporter)
-// and emits canonical panoramic.event.v1 records for spans carrying
-// panoramic.journey.id.
+// and emits canonical panoramic.event.v1 records.
 func Project(r io.Reader, now time.Time) ([]panoramic.Event, error) {
+	return ProjectWithOptions(r, now, Options{SynthesizeJourney: true})
+}
+
+// ProjectWithOptions reads OTLP trace JSON/JSONL using the supplied projection options.
+func ProjectWithOptions(r io.Reader, now time.Time, opts Options) ([]panoramic.Event, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
@@ -85,9 +99,9 @@ func Project(r io.Reader, now time.Time) ([]panoramic.Event, error) {
 		} else if err != nil {
 			// Fall back to strict line-by-line decoding so partial trailing newlines or
 			// mixed JSON lines give accurate line errors.
-			return projectLines(trimmed, now)
+			return projectLines(trimmed, now, opts)
 		}
-		events = append(events, projectPayload(payload, now)...)
+		events = append(events, projectPayload(payload, now, opts)...)
 	}
 	for _, ev := range events {
 		if err := ev.Validate(); err != nil {
@@ -99,7 +113,12 @@ func Project(r io.Reader, now time.Time) ([]panoramic.Event, error) {
 
 // WriteJSONL converts OTLP input from r and writes compact panoramic.event.v1 JSONL lines to w.
 func WriteJSONL(r io.Reader, w io.Writer, now time.Time) (int, error) {
-	events, err := Project(r, now)
+	return WriteJSONLWithOptions(r, w, now, Options{SynthesizeJourney: true})
+}
+
+// WriteJSONLWithOptions converts OTLP input with explicit projection options.
+func WriteJSONLWithOptions(r io.Reader, w io.Writer, now time.Time, opts Options) (int, error) {
+	events, err := ProjectWithOptions(r, now, opts)
 	if err != nil {
 		return 0, err
 	}
@@ -122,7 +141,7 @@ func WriteJSONL(r io.Reader, w io.Writer, now time.Time) (int, error) {
 	return len(events), nil
 }
 
-func projectLines(data []byte, now time.Time) ([]panoramic.Event, error) {
+func projectLines(data []byte, now time.Time, opts Options) ([]panoramic.Event, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	var events []panoramic.Event
@@ -137,7 +156,7 @@ func projectLines(data []byte, now time.Time) ([]panoramic.Event, error) {
 		if err := json.Unmarshal([]byte(line), &payload); err != nil {
 			return nil, fmt.Errorf("line %d: invalid OTLP JSON: %w", lineNo, err)
 		}
-		events = append(events, projectPayload(payload, now)...)
+		events = append(events, projectPayload(payload, now, opts)...)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
@@ -150,7 +169,7 @@ func projectLines(data []byte, now time.Time) ([]panoramic.Event, error) {
 	return events, nil
 }
 
-func projectPayload(payload tracePayload, now time.Time) []panoramic.Event {
+func projectPayload(payload tracePayload, now time.Time, opts Options) []panoramic.Event {
 	var out []panoramic.Event
 	for _, rs := range payload.ResourceSpans {
 		resAttrs := attrMap(rs.Resource.Attributes)
@@ -165,14 +184,111 @@ func projectPayload(payload tracePayload, now time.Time) []panoramic.Event {
 				}
 				journeyID := strAttr(merged, semconv.PanoramicJourneyID)
 				if journeyID == "" {
-					continue
+					if !opts.SynthesizeJourney || !hasSignalAnchor(sp, merged) {
+						continue
+					}
+					svc := strAttr(merged, "service.name")
+					if svc == "" {
+						svc = "unknown"
+					}
+					tid := strings.TrimSpace(sp.TraceID)
+					if len(tid) > 16 {
+						tid = tid[:16]
+					}
+					if tid == "" {
+						tid = strings.TrimSpace(sp.SpanID)
+					}
+					if tid == "" {
+						tid = "untraced"
+					}
+					journeyID = fmt.Sprintf("otel:%s:%s", svc, tid)
 				}
-				ev := buildEventFromSpan(journeyID, sp, merged, now)
-				out = append(out, ev)
+				out = append(out, buildEventsFromSpan(journeyID, sp, merged, now, opts)...)
 			}
 		}
 	}
 	return out
+}
+
+func hasSignalAnchor(sp otlpSpan, attrs map[string]anyValue) bool {
+	if isErrorStatus(sp.Status.Code) {
+		return true
+	}
+	if strAttr(attrs, semconv.PanoramicBoundaryRole) != "" ||
+		strAttr(attrs, semconv.PanoramicCohort) == semconv.PanoramicCohortControl ||
+		strAttr(attrs, semconv.PanoramicInterruptKind) != "" ||
+		strAttr(attrs, semconv.PanoramicExceptionType) != "" ||
+		strAttr(attrs, "exception.type") != "" {
+		return true
+	}
+	return false
+}
+
+func buildEventsFromSpan(journeyID string, sp otlpSpan, attrs map[string]anyValue, now time.Time, opts Options) []panoramic.Event {
+	ev := buildEventFromSpan(journeyID, sp, attrs, now)
+	if !opts.PairCompletedSpans || ev.Boundary == nil || ev.Boundary.Role != semconv.PanoramicBoundaryRoleIngress {
+		return []panoramic.Event{ev}
+	}
+	startNs := parseUnixNano(sp.StartTimeUnixNano)
+	endNs := parseUnixNano(sp.EndTimeUnixNano)
+	if startNs <= 0 || endNs <= startNs {
+		return []panoramic.Event{ev}
+	}
+
+	pairID := ""
+	if ev.Boundary.PairID != nil && *ev.Boundary.PairID != "" {
+		pairID = *ev.Boundary.PairID
+	} else {
+		tid := strings.TrimSpace(sp.TraceID)
+		if len(tid) > 12 {
+			tid = tid[:12]
+		}
+		sid := strings.TrimSpace(sp.SpanID)
+		if tid == "" {
+			tid = "span"
+		}
+		if sid == "" {
+			sid = "0"
+		}
+		pairID = fmt.Sprintf("pair-otel-%s-%s", tid, sid)
+		ev.Boundary.PairID = &pairID
+	}
+
+	ingressEv := ev
+	ingressEv.ObservedAt = time.Unix(0, startNs).UTC().Format(time.RFC3339Nano)
+	if ingressEv.ObservationID == "" {
+		ingressEv.ObservationID = panoramic.NewUUIDv7(time.Unix(0, startNs).UTC())
+	} else {
+		obsIn := ingressEv.ObservationID + ":ingress"
+		ingressEv.ObservationID = obsIn
+	}
+	ingressEv.Outcome = "ok"
+	if ingressEv.Timing != nil {
+		// Entry happens before span completion; latency belongs to the exit marker.
+		tCopy := *ingressEv.Timing
+		tCopy.DurationMs = nil
+		ingressEv.Timing = &tCopy
+	}
+
+	exitEv := ev
+	exitRole := semconv.PanoramicBoundaryRoleEgress
+	if exitEv.Interrupt != nil {
+		exitRole = semconv.PanoramicBoundaryRoleInterrupt
+	} else if isErrorStatus(sp.Status.Code) || exitEv.Outcome == "error" || exitEv.Outcome == "failed" || exitEv.Exception != nil {
+		exitRole = semconv.PanoramicBoundaryRoleError
+	}
+	exitEv.Boundary = &panoramic.Boundary{
+		PairID: &pairID,
+		Role:   exitRole,
+		URI:    ev.Boundary.URI,
+	}
+	exitEv.ObservedAt = time.Unix(0, endNs).UTC().Format(time.RFC3339Nano)
+	if ev.ObservationID != "" {
+		exitEv.ObservationID = ev.ObservationID
+	} else {
+		exitEv.ObservationID = panoramic.NewUUIDv7(time.Unix(0, endNs).UTC())
+	}
+	return []panoramic.Event{ingressEv, exitEv}
 }
 
 func buildEventFromSpan(journeyID string, sp otlpSpan, attrs map[string]anyValue, now time.Time) panoramic.Event {
@@ -218,6 +334,11 @@ func buildEventFromSpan(journeyID string, sp otlpSpan, attrs map[string]anyValue
 		observedAt = time.Unix(0, startNs).UTC().Format(time.RFC3339Nano)
 	}
 
+	stage := firstOptStr(attrs, semconv.PanoramicStage)
+	component := firstOptStr(attrs, semconv.PanoramicComponent, "code.namespace")
+	surface := deriveSurface(attrs)
+	boundaryURI := deriveBoundaryURI(attrs, surface, svcName, sp.Name)
+
 	ev := panoramic.Event{
 		SchemaVersion: panoramic.SchemaVersionV1,
 		ObservationID: strAttr(attrs, semconv.PanoramicObservationID),
@@ -236,9 +357,9 @@ func buildEventFromSpan(journeyID string, sp otlpSpan, attrs map[string]anyValue
 		ActorKind:     optStr(attrs, semconv.PanoramicActorKind),
 		Trigger:       optStr(attrs, semconv.PanoramicTrigger),
 		CheckpointID:  checkpointID,
-		Stage:         optStr(attrs, semconv.PanoramicStage),
-		Component:     optStr(attrs, semconv.PanoramicComponent),
-		Surface:       optStr(attrs, semconv.PanoramicSurface),
+		Stage:         stage,
+		Component:     component,
+		Surface:       surface,
 		Attempt:       int(intAttr(attrs, semconv.PanoramicAttempt, 1)),
 		Outcome:       outcome,
 		ErrorCode:     firstOptStr(attrs, "panoramic.error_code", "error.type"),
@@ -254,7 +375,38 @@ func buildEventFromSpan(journeyID string, sp otlpSpan, attrs map[string]anyValue
 		ev.Boundary = &panoramic.Boundary{
 			PairID: optStr(attrs, semconv.PanoramicBoundaryPairID),
 			Role:   role,
-			URI:    optStr(attrs, semconv.PanoramicBoundaryURI),
+			URI:    boundaryURI,
+		}
+	}
+
+	if ikind := strAttr(attrs, semconv.PanoramicInterruptKind); ikind != "" {
+		ev.Interrupt = &panoramic.Interrupt{
+			Kind:   ikind,
+			Signal: optStr(attrs, "process.signal"),
+			Reason: optStr(attrs, semconv.PanoramicGateReasonCode),
+		}
+	}
+
+	if exType := firstOptStr(attrs, semconv.PanoramicExceptionType, "exception.type"); exType != nil || isErrorStatus(sp.Status.Code) {
+		exName := "SpanStatusError"
+		if exType != nil {
+			exName = *exType
+		}
+		sig := firstOptStr(attrs, semconv.PanoramicExceptionSignature)
+		if sig == nil {
+			sigStr := normalizeSignature(component, exName, sp.Status.Message)
+			if sigStr != "" {
+				sig = &sigStr
+			}
+		}
+		cat := "unexpected_exception"
+		if ev.Interrupt != nil || (ev.Boundary != nil && ev.Boundary.Role == semconv.PanoramicBoundaryRoleInterrupt) {
+			cat = "interrupt"
+		}
+		ev.Exception = &panoramic.Exception{
+			Type:      exName,
+			Signature: sig,
+			Category:  &cat,
 		}
 	}
 
@@ -447,4 +599,75 @@ func nonEmptyPtr(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+func deriveSurface(attrs map[string]anyValue) *string {
+	if s := optStr(attrs, semconv.PanoramicSurface); s != nil {
+		return s
+	}
+	if strAttr(attrs, "http.request.method") != "" || strAttr(attrs, "http.route") != "" || strAttr(attrs, "url.path") != "" {
+		v := "http"
+		return &v
+	}
+	if strAttr(attrs, "messaging.system") != "" {
+		v := "job"
+		return &v
+	}
+	if strAttr(attrs, "db.system") != "" {
+		v := "db"
+		return &v
+	}
+	if strAttr(attrs, "process.command") != "" {
+		v := "cli"
+		return &v
+	}
+	return nil
+}
+
+func deriveBoundaryURI(attrs map[string]anyValue, surface *string, svcName, spName string) *string {
+	if u := optStr(attrs, semconv.PanoramicBoundaryURI); u != nil {
+		return u
+	}
+	method := strAttr(attrs, "http.request.method")
+	route := firstOptStr(attrs, "http.route", "url.path")
+	if route != nil {
+		scheme := "http"
+		if s := strAttr(attrs, "url.scheme"); s != "" {
+			scheme = s
+		}
+		if method != "" {
+			u := fmt.Sprintf("%s://%s%s", scheme, method, *route)
+			return &u
+		}
+		u := fmt.Sprintf("%s://%s", scheme, strings.TrimPrefix(*route, "/"))
+		return &u
+	}
+	if surface != nil && spName != "" {
+		u := fmt.Sprintf("%s://%s/%s", *surface, svcName, strings.ReplaceAll(strings.TrimSpace(spName), " ", "_"))
+		return &u
+	}
+	return nil
+}
+
+func normalizeSignature(component *string, exType, msg string) string {
+	comp := ""
+	if component != nil {
+		comp = *component
+	}
+	head := strings.TrimSpace(msg)
+	if idx := strings.IndexByte(head, '\n'); idx >= 0 {
+		head = head[:idx]
+	}
+	if len(head) > 120 {
+		head = head[:120]
+	}
+	parts := make([]string, 0, 3)
+	if comp != "" {
+		parts = append(parts, comp)
+	}
+	parts = append(parts, exType)
+	if head != "" {
+		parts = append(parts, head)
+	}
+	return strings.Join(parts, ":")
 }

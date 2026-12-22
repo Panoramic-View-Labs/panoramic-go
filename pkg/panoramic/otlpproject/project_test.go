@@ -52,3 +52,35 @@ func TestProjectOTLPCollectorSpansAndFilterNonPanoramic(t *testing.T) {
 		t.Fatalf("pgingest.BuildSQL roundtrip failed count=%d err=%v", sqlCount, err)
 	}
 }
+
+func TestProjectSynthesizesErrorAndPairsIngressSpans(t *testing.T) {
+	sample := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"media-pipeline"}}]},"scopeSpans":[{"spans":[{"traceId":"e02cfa2581a0d1fa32c2924bf2ed2641","spanId":"e13937a17094a832","name":"GET /api/status","startTimeUnixNano":"1797979362372407000","endTimeUnixNano":"1797979362529905000","attributes":[{"key":"http.request.method","value":{"stringValue":"GET"}},{"key":"http.route","value":{"stringValue":"/api/status"}},{"key":"panoramic.boundary.role","value":{"stringValue":"ingress"}}]},{"traceId":"72a7abe6bc6f6b44d3711f797da0dce7","spanId":"25bcafce7636c29d","name":"ScanIntakeQueuesJob","startTimeUnixNano":"1797979381700439000","endTimeUnixNano":"1797979381720240000","status":{"code":2,"message":"cannot load such file -- panoramic_view/active_record_append_only"},"attributes":[{"key":"code.namespace","value":{"stringValue":"ScanIntakeQueuesJob"}}]}]}]}]}`
+
+	now := time.Date(2026, 12, 22, 22, 0, 0, 0, time.UTC)
+	events, err := ProjectWithOptions(strings.NewReader(sample), now, Options{
+		SynthesizeJourney:  true,
+		PairCompletedSpans: true,
+	})
+	if err != nil {
+		t.Fatalf("ProjectWithOptions returned error: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events (paired ingress+egress + stock error span), got %d", len(events))
+	}
+	if events[0].Boundary == nil || events[0].Boundary.Role != semconv.PanoramicBoundaryRoleIngress {
+		t.Fatalf("expected ingress first event, got %+v", events[0].Boundary)
+	}
+	if events[1].Boundary == nil || events[1].Boundary.Role != semconv.PanoramicBoundaryRoleEgress {
+		t.Fatalf("expected closing egress event, got %+v", events[1].Boundary)
+	}
+	if *events[0].Boundary.PairID != *events[1].Boundary.PairID {
+		t.Fatalf("pair mismatch: %q vs %q", *events[0].Boundary.PairID, *events[1].Boundary.PairID)
+	}
+	if events[0].Surface == nil || *events[0].Surface != "http" || events[0].Boundary.URI == nil || *events[0].Boundary.URI != "http://GET/api/status" {
+		t.Fatalf("expected derived http surface and URI, got surface=%v uri=%v", events[0].Surface, events[0].Boundary.URI)
+	}
+	errEv := events[2]
+	if !strings.HasPrefix(errEv.JourneyID, "otel:media-pipeline:") || errEv.Exception == nil || errEv.Exception.Signature == nil {
+		t.Fatalf("expected synthesized journey + exception metadata for stock error span, got %+v", errEv)
+	}
+}
