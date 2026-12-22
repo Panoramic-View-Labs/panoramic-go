@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/semconv"
+	"github.com/panoramicviewlabs/panoramic-go/semconv"
 )
 
 // Sink consumes validated panoramic.event.v1 records.

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/semconv"
+	"github.com/panoramicviewlabs/panoramic-go/semconv"
 )
 
 const SchemaVersionV1 = "panoramic.event.v1"

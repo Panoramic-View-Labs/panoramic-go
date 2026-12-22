@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic"
-	"github.com/Panoramic-View-Labs/panoramic-go/semconv"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
+	"github.com/panoramicviewlabs/panoramic-go/semconv"
 )
 
 func TestEventNormalizeValidateAndMetricLabels(t *testing.T) {

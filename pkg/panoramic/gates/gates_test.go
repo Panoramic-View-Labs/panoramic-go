@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/gates"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
 )
 
 func TestStampFromGitCommitAndSchemaValidation(t *testing.T) {

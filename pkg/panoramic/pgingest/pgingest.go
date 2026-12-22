@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
 )
 
 // BuildSQL converts a stream of panoramic.event.v1 JSON lines into idempotent

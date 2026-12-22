@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/verify"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/verify"
 )
 
 func TestVerifyZ3WithMockRunner(t *testing.T) {

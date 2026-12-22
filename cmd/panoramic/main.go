@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic"
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/gates"
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/pgingest"
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/verify"
-	"github.com/Panoramic-View-Labs/panoramic-go/semconv"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/pgingest"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/verify"
+	"github.com/panoramicviewlabs/panoramic-go/semconv"
 )
 
 func main() {

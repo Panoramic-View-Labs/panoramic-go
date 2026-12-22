@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/pgingest"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/pgingest"
 )
 
 func TestBuildSQLFromJSONL(t *testing.T) {

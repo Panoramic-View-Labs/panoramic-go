@@ -1,3 +1,3 @@
-module github.com/Panoramic-View-Labs/panoramic-go
+module github.com/panoramicviewlabs/panoramic-go
 
 go 1.24
