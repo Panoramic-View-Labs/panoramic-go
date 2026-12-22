@@ -1,4 +1,4 @@
-# shell/panoramic.sh — Thin Zsh/Bash shim over the `panoramic` Go CLI.
+# shell/panoramic.sh: Thin Zsh/Bash shim over the `panoramic` Go CLI.
 # Never builds JSON in shell; delegates validation and sinks to `panoramic`.
 
 panoramic_cli_bin() {
