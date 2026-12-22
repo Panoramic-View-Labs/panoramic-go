@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic"
+	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/gates"
+	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/pgingest"
 	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic/verify"
 	"github.com/Panoramic-View-Labs/panoramic-go/semconv"
 )
@@ -23,6 +25,14 @@ func main() {
 	switch os.Args[1] {
 	case "emit":
 		if err := runEmit(os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "gates":
+		if err := runGates(os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "ingest-pg":
+		if err := runIngestPG(os.Args[2:]); err != nil {
 			fatal(err)
 		}
 	case "verify":
@@ -44,9 +54,11 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: panoramic <command> [options]
 
 Commands:
-  emit     Validate and emit a panoramic.event.v1 record (flags or JSON stdin)
-  verify   Verify Z3 SMT proofs, D2 diagrams, or catalog source-line anchors
-  env      Print active Panoramic carrier context from environment variables`)
+  emit       Validate and emit a panoramic.event.v1 record (flags or JSON stdin)
+  gates      Emit Gates and Waits stamps (panoramic.gate.v1) from git/tool evidence
+  ingest-pg  Load panoramic.event.v1 JSONL into a panoramic-pg PostgreSQL schema
+  verify     Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
+  env        Print active Panoramic carrier context from environment variables`)
 }
 
 func runEmit(args []string) error {
@@ -118,6 +130,90 @@ func runEmit(args []string) error {
 	return sink.Emit(ctx, ev)
 }
 
+func runGates(args []string) error {
+	if len(args) == 0 || args[0] != "stamp" {
+		return fmt.Errorf("usage: panoramic gates stamp --work-item <id> --gate <id> --owner <role> [--git-rev HEAD]")
+	}
+	fs := flag.NewFlagSet("gates stamp", flag.ContinueOnError)
+	repo := fs.String("repo", ".", "git repository path when using --git-rev")
+	gitRev := fs.String("git-rev", "", "git revision to stamp from committer timestamp")
+	workItem := fs.String("work-item", "", "work_item_id")
+	gateID := fs.String("gate", "", "gate_id")
+	owner := fs.String("owner", "", "owner_role")
+	sourceKind := fs.String("source-kind", "", "source_kind")
+	sourceRef := fs.String("source-ref", "", "source_ref")
+	stampedAt := fs.String("stamped-at", "", "RFC3339 timestamp")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	var stamp gates.Stamp
+	var err error
+	if *gitRev != "" {
+		stamp, err = gates.StampFromGitCommit(*repo, *gitRev, *workItem, *gateID, *owner)
+		if err != nil {
+			return err
+		}
+	} else {
+		stamp = gates.Stamp{
+			SchemaVersion: gates.GateSchemaVersionV1,
+			WorkItemID:    *workItem,
+			GateID:        *gateID,
+			OwnerRole:     *owner,
+			StampedAt:     *stampedAt,
+			SourceKind:    *sourceKind,
+			SourceRef:     *sourceRef,
+			SpanKind:      "gate_work",
+		}
+	}
+	line, err := gates.MarshalLine(stamp)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(line))
+	return nil
+}
+
+func runIngestPG(args []string) error {
+	fs := flag.NewFlagSet("ingest-pg", flag.ContinueOnError)
+	file := fs.String("file", "", "JSONL input file (defaults to stdin)")
+	db := fs.String("db", "", "PostgreSQL connection string or database name")
+	dryRun := fs.Bool("dry-run", false, "Print generated SQL instead of executing via psql")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var r io.Reader = os.Stdin
+	if *file != "" {
+		f, err := os.Open(*file)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		r = f
+	}
+	sqlText, count, err := pgingest.BuildSQL(r)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		fmt.Println("ingest-pg: 0 events")
+		return nil
+	}
+	if *dryRun {
+		_, err = os.Stdout.WriteString(sqlText)
+		return err
+	}
+	if strings.TrimSpace(*db) == "" {
+		return fmt.Errorf("--db is required unless --dry-run is set")
+	}
+	if err := pgingest.ExecuteSQL(*db, sqlText); err != nil {
+		return err
+	}
+	fmt.Printf("ingest-pg: loaded %d event(s)\n", count)
+	return nil
+}
+
 func runVerify(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: panoramic verify <z3|diagrams|catalog> [options]")
@@ -158,7 +254,7 @@ func runVerify(args []string) error {
 
 	case "diagrams":
 		fs := flag.NewFlagSet("verify diagrams", flag.ContinueOnError)
-		dir := fs.String("dir", "docs/diagrams", "D2 source directory")
+		dir := fs.String("dir", "docs/diagrams", "D2/DOT source directory")
 		outDir := fs.String("out", "", "SVG output directory (default <dir>/svg)")
 		check := fs.Bool("check", false, "fail on SVG drift instead of writing")
 		if err := fs.Parse(args[1:]); err != nil {

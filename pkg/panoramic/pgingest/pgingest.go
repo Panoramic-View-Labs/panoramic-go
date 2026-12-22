@@ -1,0 +1,230 @@
+package pgingest
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+
+	"github.com/Panoramic-View-Labs/panoramic-go/pkg/panoramic"
+)
+
+// BuildSQL converts a stream of panoramic.event.v1 JSON lines into idempotent
+// PostgreSQL statements targeting the panoramic-pg schema (panoramic.runs,
+// panoramic.observations, and panoramic.boundary_events).
+func BuildSQL(r io.Reader) (string, int, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var sb strings.Builder
+	sb.WriteString("BEGIN;\n")
+	count := 0
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ev panoramic.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			return "", count, fmt.Errorf("line %d: invalid JSON: %w", count+1, err)
+		}
+		if err := ev.Validate(); err != nil {
+			return "", count, fmt.Errorf("line %d: invalid event: %w", count+1, err)
+		}
+		count++
+
+		extJSON := marshalMap(ev.Extensions)
+		wfCtxJSON := marshalMap(ev.WorkflowContext)
+		locJSON := marshalAny(ev.CodeLocation)
+
+		// Ensure parent run exists idempotently.
+		sb.WriteString(fmt.Sprintf(
+			"INSERT INTO panoramic.runs (run_id, journey_id, correlation_id, parent_run_id, baseline_run_id, workflow_id, flow_id, surface_flow_id, cohort, intent_id, actor_kind, trigger, fixture_key, service_name, code_revision, started_at) "+
+				"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::timestamptz) "+
+				"ON CONFLICT (run_id) DO NOTHING;\n",
+			sqlText(ev.RunID),
+			sqlText(ev.JourneyID),
+			sqlNullText(ev.CorrelationID),
+			sqlNullText(ev.ParentRunID),
+			sqlNullText(ev.BaselineRunID),
+			sqlText(ev.WorkflowID),
+			sqlText(ev.FlowID),
+			sqlNullText(ev.SurfaceFlowID),
+			sqlText(ev.Cohort),
+			sqlNullText(ev.IntentID),
+			sqlNullText(ev.ActorKind),
+			sqlNullText(ev.Trigger),
+			sqlNullText(ev.FixtureKey),
+			sqlText(ev.Service.Name),
+			sqlNullText(ev.Service.Revision),
+			sqlText(ev.ObservedAt),
+		))
+
+		var bPair, bRole, bURI *string
+		if ev.Boundary != nil {
+			bPair = ev.Boundary.PairID
+			bRole = &ev.Boundary.Role
+			bURI = ev.Boundary.URI
+		}
+		var gID, gRoute, gDec, gDisp, gReason, gOwner *string
+		if ev.Gate != nil {
+			gID = &ev.Gate.GateID
+			gRoute = ev.Gate.RouteID
+			gDec = ev.Gate.Decision
+			gDisp = &ev.Gate.Disposition
+			gReason = ev.Gate.ReasonCode
+			gOwner = ev.Gate.Owner
+		}
+		var durMs, qWaitMs, prevMs, handoffMs *float64
+		if ev.Timing != nil {
+			durMs = ev.Timing.DurationMs
+			qWaitMs = ev.Timing.QueueWaitMs
+			prevMs = ev.Timing.TimeSincePreviousMs
+			handoffMs = ev.Timing.HandoffLatencyMs
+		}
+		var traceID, spanID, traceparent *string
+		if ev.OTel != nil {
+			traceID = ev.OTel.TraceID
+			spanID = ev.OTel.SpanID
+			traceparent = ev.OTel.Traceparent
+		}
+		attempt := ev.Attempt
+		if attempt <= 0 {
+			attempt = 1
+		}
+
+		sb.WriteString(fmt.Sprintf(
+			"INSERT INTO panoramic.observations ("+
+				"observation_id, observed_at, journey_id, run_id, correlation_id, workflow_id, flow_id, cohort, "+
+				"checkpoint_id, stage, component, surface, attempt, outcome, error_code, "+
+				"boundary_pair_id, boundary_role, boundary_uri, "+
+				"gate_id, gate_route_id, gate_decision, gate_disposition, gate_reason_code, gate_owner, "+
+				"duration_ms, queue_wait_ms, time_since_previous_ms, handoff_latency_ms, "+
+				"otel_trace_id, otel_span_id, otel_traceparent, code_location, workflow_context, extensions"+
+				") VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb) "+
+				"ON CONFLICT (observation_id) DO NOTHING;\n",
+			sqlText(ev.ObservationID),
+			sqlText(ev.ObservedAt),
+			sqlText(ev.JourneyID),
+			sqlText(ev.RunID),
+			sqlNullText(ev.CorrelationID),
+			sqlText(ev.WorkflowID),
+			sqlText(ev.FlowID),
+			sqlText(ev.Cohort),
+			sqlText(ev.CheckpointID),
+			sqlNullText(ev.Stage),
+			sqlNullText(ev.Component),
+			sqlNullText(ev.Surface),
+			attempt,
+			sqlText(ev.Outcome),
+			sqlNullText(ev.ErrorCode),
+			sqlNullText(bPair),
+			sqlNullText(bRole),
+			sqlNullText(bURI),
+			sqlNullText(gID),
+			sqlNullText(gRoute),
+			sqlNullText(gDec),
+			sqlNullText(gDisp),
+			sqlNullText(gReason),
+			sqlNullText(gOwner),
+			sqlNullFloat(durMs),
+			sqlNullFloat(qWaitMs),
+			sqlNullFloat(prevMs),
+			sqlNullFloat(handoffMs),
+			sqlNullText(traceID),
+			sqlNullText(spanID),
+			sqlNullText(traceparent),
+			locJSON,
+			wfCtxJSON,
+			extJSON,
+		))
+
+		if ev.Boundary != nil && ev.Boundary.PairID != nil && *ev.Boundary.PairID != "" {
+			surface := derefOr(ev.Surface, "unknown")
+			uri := derefOr(ev.Boundary.URI, "unknown://")
+			trigger := derefOr(ev.Trigger, "stream")
+			actor := derefOr(ev.ActorKind, "service")
+			sb.WriteString(fmt.Sprintf(
+				"INSERT INTO panoramic.boundary_events (event_id, observed_at, run_id, journey_id, boundary_pair_id, boundary_role, surface, boundary_uri, trigger, actor_kind, outcome, extensions) "+
+					"VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) "+
+					"ON CONFLICT (event_id) DO NOTHING;\n",
+				sqlText(ev.ObservationID),
+				sqlText(ev.ObservedAt),
+				sqlText(ev.RunID),
+				sqlText(ev.JourneyID),
+				sqlText(*ev.Boundary.PairID),
+				sqlText(ev.Boundary.Role),
+				sqlText(surface),
+				sqlText(uri),
+				sqlText(trigger),
+				sqlText(actor),
+				sqlText(ev.Outcome),
+				extJSON,
+			))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", count, err
+	}
+	sb.WriteString("COMMIT;\n")
+	return sb.String(), count, nil
+}
+
+// ExecuteSQL pipes generated SQL to psql targeting dbConn (database name or URL).
+func ExecuteSQL(dbConn, sqlText string) error {
+	cmd := exec.Command("psql", "-v", "ON_ERROR_STOP=1", "-q", dbConn)
+	cmd.Stdin = strings.NewReader(sqlText)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("psql failed: %w (%s)", err, strings.TrimSpace(errBuf.String()))
+	}
+	return nil
+}
+
+func sqlText(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func sqlNullText(s *string) string {
+	if s == nil {
+		return "NULL"
+	}
+	return sqlText(*s)
+}
+
+func sqlNullFloat(f *float64) string {
+	if f == nil {
+		return "NULL"
+	}
+	return fmt.Sprintf("%g", *f)
+}
+
+func marshalMap(m map[string]any) string {
+	if len(m) == 0 {
+		return "'{}'"
+	}
+	b, _ := json.Marshal(m)
+	return sqlText(string(b))
+}
+
+func marshalAny(v any) string {
+	if v == nil {
+		return "NULL"
+	}
+	b, _ := json.Marshal(v)
+	if string(b) == "null" {
+		return "NULL"
+	}
+	return sqlText(string(b))
+}
+
+func derefOr(s *string, fallback string) string {
+	if s == nil || *s == "" {
+		return fallback
+	}
+	return *s
+}
