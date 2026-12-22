@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -9,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/otlpproject"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/pgingest"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/verify"
 	"github.com/panoramicviewlabs/panoramic-go/semconv"
@@ -35,6 +38,10 @@ func main() {
 		if err := runIngestPG(os.Args[2:]); err != nil {
 			fatal(err)
 		}
+	case "otel-project":
+		if err := runOTelProject(os.Args[2:]); err != nil {
+			fatal(err)
+		}
 	case "verify":
 		if err := runVerify(os.Args[2:]); err != nil {
 			fatal(err)
@@ -54,11 +61,12 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: panoramic <command> [options]
 
 Commands:
-  emit       Validate and emit a panoramic.event.v1 record (flags or JSON stdin)
-  gates      Emit Gates and Waits stamps (panoramic.gate.v1) from git/tool evidence
-  ingest-pg  Load panoramic.event.v1 JSONL into a panoramic-pg PostgreSQL schema
-  verify     Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
-  env        Print active Panoramic carrier context from environment variables`)
+  emit          Validate and emit a panoramic.event.v1 record (flags or JSON stdin)
+  gates         Emit Gates and Waits stamps (panoramic.gate.v1) from git/tool evidence
+  ingest-pg     Load panoramic.event.v1 (or -otlp) into a panoramic-pg PostgreSQL schema
+  otel-project  Project OTLP resourceSpans JSON/JSONL carrying panoramic.* to panoramic.event.v1
+  verify        Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
+  env           Print active Panoramic carrier context from environment variables`)
 }
 
 func runEmit(args []string) error {
@@ -179,6 +187,7 @@ func runIngestPG(args []string) error {
 	file := fs.String("file", "", "JSONL input file (defaults to stdin)")
 	db := fs.String("db", "", "PostgreSQL connection string or database name")
 	dryRun := fs.Bool("dry-run", false, "Print generated SQL instead of executing via psql")
+	otlpMode := fs.Bool("otlp", false, "Project OTLP resourceSpans JSON/JSONL into panoramic.event.v1 before ingesting")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -191,6 +200,13 @@ func runIngestPG(args []string) error {
 		}
 		defer f.Close()
 		r = f
+	}
+	if *otlpMode {
+		var buf bytes.Buffer
+		if _, err := otlpproject.WriteJSONL(r, &buf, time.Now().UTC()); err != nil {
+			return err
+		}
+		r = &buf
 	}
 	sqlText, count, err := pgingest.BuildSQL(r)
 	if err != nil {
@@ -212,6 +228,41 @@ func runIngestPG(args []string) error {
 	}
 	fmt.Printf("ingest-pg: loaded %d event(s)\n", count)
 	return nil
+}
+
+func runOTelProject(args []string) error {
+	fs := flag.NewFlagSet("otel-project", flag.ContinueOnError)
+	file := fs.String("file", "", "OTLP resourceSpans JSON/JSONL input file (defaults to stdin)")
+	out := fs.String("out", "", "panoramic.event.v1 JSONL output path (defaults to stdout)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var r io.Reader = os.Stdin
+	if *file != "" {
+		f, err := os.Open(*file)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		r = f
+	}
+
+	var w io.Writer = os.Stdout
+	if *out != "" {
+		if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+			return err
+		}
+		f, err := os.Create(*out)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		w = f
+	}
+
+	_, err := otlpproject.WriteJSONL(r, w, time.Now().UTC())
+	return err
 }
 
 func runVerify(args []string) error {
