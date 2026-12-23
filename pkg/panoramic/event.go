@@ -97,6 +97,7 @@ type Event struct {
 	Component       *string        `json:"component,omitempty"`
 	Surface         *string        `json:"surface,omitempty"`
 	Attempt         int            `json:"attempt,omitempty"`
+	CausalSeq       *int           `json:"causal_seq,omitempty"`
 	Outcome         string         `json:"outcome"`
 	ErrorCode       *string        `json:"error_code,omitempty"`
 	Boundary        *Boundary      `json:"boundary,omitempty"`

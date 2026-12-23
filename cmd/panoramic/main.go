@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/catalogexport"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/otlpproject"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/pgingest"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/sweeper"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/verify"
 	"github.com/panoramicviewlabs/panoramic-go/semconv"
 )
@@ -42,6 +44,14 @@ func main() {
 		if err := runOTelProject(os.Args[2:]); err != nil {
 			fatal(err)
 		}
+	case "sweep":
+		if err := runSweep(os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "catalog-export":
+		if err := runCatalogExport(os.Args[2:]); err != nil {
+			fatal(err)
+		}
 	case "verify":
 		if err := runVerify(os.Args[2:]); err != nil {
 			fatal(err)
@@ -61,12 +71,14 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: panoramic <command> [options]
 
 Commands:
-  emit          Validate and emit a panoramic.event.v1 record (flags or JSON stdin)
-  gates         Emit Gates and Waits stamps (panoramic.gate.v1) from git/tool evidence
-  ingest-pg     Load panoramic.event.v1 (or -otlp) into a panoramic-pg PostgreSQL schema
-  otel-project  Project OTLP resourceSpans JSON/JSONL carrying panoramic.* to panoramic.event.v1
-  verify        Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
-  env           Print active Panoramic carrier context from environment variables`)
+  emit            Validate and emit a panoramic.event.v1 record (flags or JSON stdin)
+  gates           Emit Gates and Waits stamps (panoramic.gate.v1) from git/tool evidence
+  ingest-pg       Load panoramic.event.v1 / panoramic.gate.v1 (or -otlp) into panoramic-pg
+  otel-project    Project OTLP resourceSpans JSON/JSONL carrying panoramic.* to panoramic.event.v1
+  sweep           Emit dead-man timeout interrupts for open ingress pairs older than -ttl
+  catalog-export  Synthesize candidate panoramic.catalog.v1 from Groma C4 + Graphify AST
+  verify          Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
+  env             Print active Panoramic carrier context from environment variables`)
 }
 
 func runEmit(args []string) error {
@@ -344,6 +356,114 @@ func runVerify(args []string) error {
 	default:
 		return fmt.Errorf("unknown verify target %q (expected z3, diagrams, or catalog)", args[0])
 	}
+}
+
+func runSweep(args []string) error {
+	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
+	file := fs.String("file", "", "panoramic.event.v1 JSONL input file")
+	db := fs.String("db", "", "PostgreSQL connection string or database name (reads panoramic.v_open_pairs)")
+	ttl := fs.Duration("ttl", 15*time.Minute, "dead-man expiration threshold")
+	nowStr := fs.String("now", "", "override reference RFC3339 timestamp")
+	ingest := fs.Bool("ingest", false, "also ingest timeout interrupt closures directly back into -db")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if strings.TrimSpace(*nowStr) != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, *nowStr)
+		if err != nil {
+			return fmt.Errorf("invalid -now timestamp: %w", err)
+		}
+		now = parsed.UTC()
+	}
+
+	var expired []panoramic.Event
+	switch {
+	case *db != "":
+		pairs, err := sweeper.QueryPGOpenPairs(*db)
+		if err != nil {
+			return err
+		}
+		expired = sweeper.FindExpired(pairs, now, *ttl)
+	case *file != "":
+		f, err := os.Open(*file)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		expired, err = sweeper.SweepReader(f, now, *ttl)
+		if err != nil {
+			return err
+		}
+	default:
+		var err error
+		expired, err = sweeper.SweepReader(os.Stdin, now, *ttl)
+		if err != nil {
+			return err
+		}
+	}
+
+	var buf bytes.Buffer
+	for _, ev := range expired {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if *ingest {
+		if strings.TrimSpace(*db) == "" {
+			return fmt.Errorf("-ingest requires -db")
+		}
+		if len(expired) > 0 {
+			sqlText, count, err := pgingest.BuildSQL(bytes.NewReader(buf.Bytes()))
+			if err != nil {
+				return err
+			}
+			if err := pgingest.ExecuteSQL(*db, sqlText); err != nil {
+				return err
+			}
+			fmt.Printf("sweep: closed %d expired pair(s) in %s\n", count, *db)
+			return nil
+		}
+		fmt.Println("sweep: 0 expired pairs")
+		return nil
+	}
+	_, err := os.Stdout.Write(buf.Bytes())
+	return err
+}
+
+func runCatalogExport(args []string) error {
+	fs := flag.NewFlagSet("catalog-export", flag.ContinueOnError)
+	root := fs.String("root", ".", "repository root containing groma/ and graphify-out/")
+	systemID := fs.String("system", "", "system identifier override")
+	repoName := fs.String("repo", "", "source repository identifier")
+	out := fs.String("out", "", "catalog.v1 JSON output path (defaults to stdout)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cat, err := catalogexport.ExportCandidateCatalog(catalogexport.Options{
+		RootDir:  *root,
+		SystemID: *systemID,
+		RepoName: *repoName,
+	})
+	if err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(cat, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	if *out != "" {
+		if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(*out, raw, 0o644)
+	}
+	_, err = os.Stdout.Write(raw)
+	return err
 }
 
 func runEnv(args []string) {

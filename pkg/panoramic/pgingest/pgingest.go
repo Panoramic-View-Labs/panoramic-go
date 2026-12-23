@@ -10,11 +10,11 @@ import (
 	"strings"
 
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
 )
 
-// BuildSQL converts a stream of panoramic.event.v1 JSON lines into idempotent
-// PostgreSQL statements targeting the panoramic-pg schema (panoramic.runs,
-// panoramic.observations, and panoramic.boundary_events).
+// BuildSQL converts a stream of panoramic.event.v1 and panoramic.gate.v1 JSON lines
+// into idempotent PostgreSQL statements targeting panoramic-pg.
 func BuildSQL(r io.Reader) (string, int, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -27,6 +27,47 @@ func BuildSQL(r io.Reader) (string, int, error) {
 		if line == "" {
 			continue
 		}
+		var header struct {
+			SchemaVersion string `json:"schema_version"`
+		}
+		if err := json.Unmarshal([]byte(line), &header); err != nil {
+			return "", count, fmt.Errorf("line %d: invalid JSON: %w", count+1, err)
+		}
+		if header.SchemaVersion == gates.GateSchemaVersionV1 {
+			var stamp gates.Stamp
+			if err := json.Unmarshal([]byte(line), &stamp); err != nil {
+				return "", count, fmt.Errorf("line %d: invalid gate JSON: %w", count+1, err)
+			}
+			if err := stamp.Validate(); err != nil {
+				return "", count, fmt.Errorf("line %d: invalid gate stamp: %w", count+1, err)
+			}
+			count++
+			spanKind := stamp.SpanKind
+			if spanKind == "" {
+				spanKind = "gate_work"
+			}
+			sb.WriteString(fmt.Sprintf(
+				"INSERT INTO panoramic.gate_stamps (work_item_id, gate_id, owner_role, stamped_at, source_kind, source_ref, run_id, span_kind, duration_ms, wait_ms) "+
+					"SELECT %s, %s, %s, %s::timestamptz, %s, %s, %s, %s, %s, %s "+
+					"WHERE NOT EXISTS (SELECT 1 FROM panoramic.gate_stamps WHERE work_item_id = %s AND gate_id = %s AND source_kind = %s AND source_ref = %s);\n",
+				sqlText(stamp.WorkItemID),
+				sqlText(stamp.GateID),
+				sqlText(stamp.OwnerRole),
+				sqlText(stamp.StampedAt),
+				sqlText(stamp.SourceKind),
+				sqlText(stamp.SourceRef),
+				sqlNullText(stamp.RunID),
+				sqlText(spanKind),
+				sqlNullFloat(stamp.DurationMs),
+				sqlNullFloat(stamp.WaitMs),
+				sqlText(stamp.WorkItemID),
+				sqlText(stamp.GateID),
+				sqlText(stamp.SourceKind),
+				sqlText(stamp.SourceRef),
+			))
+			continue
+		}
+
 		var ev panoramic.Event
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			return "", count, fmt.Errorf("line %d: invalid JSON: %w", count+1, err)
@@ -140,13 +181,13 @@ func BuildSQL(r io.Reader) (string, int, error) {
 		sb.WriteString(fmt.Sprintf(
 			"INSERT INTO panoramic.observations ("+
 				"observation_id, observed_at, journey_id, run_id, correlation_id, workflow_id, flow_id, cohort, "+
-				"checkpoint_id, stage, component, surface, attempt, outcome, error_code, "+
+		"checkpoint_id, stage, component, surface, attempt, causal_seq, outcome, error_code, " +
 				"exception_type, exception_signature, interrupt_kind, "+
 				"boundary_pair_id, boundary_role, boundary_uri, "+
 				"gate_id, gate_route_id, gate_decision, gate_disposition, gate_reason_code, gate_owner, "+
 				"duration_ms, queue_wait_ms, time_since_previous_ms, handoff_latency_ms, "+
 				"otel_trace_id, otel_span_id, otel_traceparent, code_location, workflow_context, extensions"+
-				") VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb) "+
+				") VALUES (%s, %s::timestamptz, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb) "+
 				"ON CONFLICT (observation_id) DO NOTHING;\n",
 			sqlText(ev.ObservationID),
 			sqlText(ev.ObservedAt),
@@ -161,6 +202,7 @@ func BuildSQL(r io.Reader) (string, int, error) {
 			sqlNullText(ev.Component),
 			sqlNullText(ev.Surface),
 			attempt,
+			sqlNullInt(ev.CausalSeq),
 			sqlText(ev.Outcome),
 			sqlNullText(ev.ErrorCode),
 			sqlNullText(exceptionType),
@@ -248,6 +290,13 @@ func sqlNullFloat(f *float64) string {
 		return "NULL"
 	}
 	return fmt.Sprintf("%g", *f)
+}
+
+func sqlNullInt(n *int) string {
+	if n == nil {
+		return "NULL"
+	}
+	return fmt.Sprintf("%d", *n)
 }
 
 func marshalMap(m map[string]any) string {
