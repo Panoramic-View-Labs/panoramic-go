@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -57,7 +58,9 @@ func main() {
 			fatal(err)
 		}
 	case "env":
-		runEnv(os.Args[2:])
+		if err := runEnv(os.Args[2:]); err != nil {
+			fatal(err)
+		}
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -151,6 +154,10 @@ func runEmit(args []string) error {
 }
 
 func runGates(args []string) error {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Println("usage: panoramic gates stamp --work-item <id> --gate <id> --owner <role> [--git-rev HEAD]")
+		return nil
+	}
 	if len(args) == 0 || args[0] != "stamp" {
 		return fmt.Errorf("usage: panoramic gates stamp --work-item <id> --gate <id> --owner <role> [--git-rev HEAD]")
 	}
@@ -291,6 +298,9 @@ func runVerify(args []string) error {
 		return fmt.Errorf("usage: panoramic verify <z3|diagrams|catalog> [options]")
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Println("usage: panoramic verify <z3|diagrams|catalog> [options]")
+		return nil
 	case "z3":
 		fs := flag.NewFlagSet("verify z3", flag.ContinueOnError)
 		root := fs.String("root", ".", "repository root")
@@ -466,23 +476,29 @@ func runCatalogExport(args []string) error {
 	return err
 }
 
-func runEnv(args []string) {
+func runEnv(args []string) error {
 	fs := flag.NewFlagSet("env", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "emit JSON")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	c := panoramic.CarrierFromEnv(os.Getenv)
 	if *asJSON {
 		enc, _ := json.MarshalIndent(c, "", "  ")
 		fmt.Println(string(enc))
-		return
+		return nil
 	}
 	for _, line := range c.Environ() {
 		parts := strings.SplitN(line, "=", 2)
 		fmt.Printf("export %s=%q\n", parts[0], parts[1])
 	}
+	return nil
 }
 
 func fatal(err error) {
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
 	fmt.Fprintf(os.Stderr, "panoramic: %v\n", err)
 	os.Exit(1)
 }
