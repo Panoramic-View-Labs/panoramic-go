@@ -90,6 +90,7 @@ type Event struct {
 	Cohort          string         `json:"cohort"`
 	FixtureKey      *string        `json:"fixture_key,omitempty"`
 	IntentID        *string        `json:"intent_id,omitempty"`
+	NarrativeRef    *string        `json:"narrative_ref,omitempty"`
 	ActorKind       *string        `json:"actor_kind,omitempty"`
 	Trigger         *string        `json:"trigger,omitempty"`
 	CheckpointID    string         `json:"checkpoint_id"`

@@ -21,17 +21,30 @@ type Options struct {
 	RepoName string
 }
 
+// NarrativeContract records why a workflow or asset exists and what outcome it promises.
+type NarrativeContract struct {
+	NarrativeID          *string  `json:"narrative_id,omitempty"`
+	StatedPurpose        string   `json:"stated_purpose"`
+	Promise              string   `json:"promise"`
+	ConsequenceIfBroken  *string  `json:"consequence_if_broken,omitempty"`
+	AcceptableInterrupts []string `json:"acceptable_interrupts,omitempty"`
+	DialoguePrompt       *string  `json:"dialogue_prompt,omitempty"`
+	OwnerRole            *string  `json:"owner_role,omitempty"`
+	ReviewedAt           *string  `json:"reviewed_at,omitempty"`
+}
+
 // Catalog matches spec/schemas/panoramic.catalog.v1.schema.json.
 type Catalog struct {
-	SchemaVersion          int         `json:"schema_version"`
-	RegistryID             string      `json:"registry_id"`
-	SourceSystemID         string      `json:"source_system_id"`
-	ReviewedSourceRevision string      `json:"reviewed_source_revision"`
-	SourceRevisionState    string      `json:"source_revision_state"`
-	Description            string      `json:"description,omitempty"`
-	Communities            []Community `json:"communities"`
-	Domains                []Domain    `json:"domains"`
-	Assets                 []Asset     `json:"assets"`
+	SchemaVersion          int                `json:"schema_version"`
+	RegistryID             string             `json:"registry_id"`
+	SourceSystemID         string             `json:"source_system_id"`
+	ReviewedSourceRevision string             `json:"reviewed_source_revision"`
+	SourceRevisionState    string             `json:"source_revision_state"`
+	Description            string             `json:"description,omitempty"`
+	Narrative              *NarrativeContract `json:"narrative,omitempty"`
+	Communities            []Community        `json:"communities"`
+	Domains                []Domain           `json:"domains"`
+	Assets                 []Asset            `json:"assets"`
 }
 
 type Community struct {
@@ -42,20 +55,22 @@ type Community struct {
 }
 
 type Domain struct {
-	ID          string `json:"id"`
-	CommunityID string `json:"community_id"`
-	Name        string `json:"name"`
-	DomainType  string `json:"domain_type"`
-	Lifecycle   string `json:"lifecycle"`
+	ID          string             `json:"id"`
+	CommunityID string             `json:"community_id"`
+	Name        string             `json:"name"`
+	DomainType  string             `json:"domain_type"`
+	Lifecycle   string             `json:"lifecycle"`
+	Narrative   *NarrativeContract `json:"narrative,omitempty"`
 }
 
 type Asset struct {
-	ID        string   `json:"id"`
-	Type      string   `json:"type"`
-	Name      string   `json:"name"`
-	DomainID  string   `json:"domain_id"`
-	Lifecycle string   `json:"lifecycle"`
-	Sources   []Source `json:"sources"`
+	ID        string             `json:"id"`
+	Type      string             `json:"type"`
+	Name      string             `json:"name"`
+	DomainID  string             `json:"domain_id"`
+	Lifecycle string             `json:"lifecycle"`
+	Narrative *NarrativeContract `json:"narrative,omitempty"`
+	Sources   []Source           `json:"sources"`
 }
 
 type Source struct {
@@ -239,13 +254,21 @@ func ExportCandidateCatalog(opts Options) (Catalog, error) {
 			continue
 		}
 		ensureDomain(c.Parent)
+		dialogue := fmt.Sprintf("Compare runtime boundary pairs and queue waits for %s against this candidate purpose before promoting to approved.", c.Title)
+		nid := "narrative/" + c.ID
 		assets = append(assets, Asset{
 			ID:        c.ID,
 			Type:      "technology_asset",
 			Name:      c.Title,
 			DomainID:  c.Parent,
 			Lifecycle: "candidate",
-			Sources:   sources,
+			Narrative: &NarrativeContract{
+				NarrativeID:    &nid,
+				StatedPurpose:  fmt.Sprintf("Execute %s cleanly inside %s.", c.Title, systemID),
+				Promise:        fmt.Sprintf("Every ingress to %s resolves 1:1 to a verified egress or explicit interrupt/error.", c.ID),
+				DialoguePrompt: &dialogue,
+			},
+			Sources: sources,
 		})
 	}
 

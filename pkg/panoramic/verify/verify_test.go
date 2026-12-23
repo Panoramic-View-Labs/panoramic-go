@@ -113,4 +113,12 @@ func TestVerifyCatalogAnchors(t *testing.T) {
 	if _, err := verify.VerifyCatalog(badCatalog, dir); err == nil {
 		t.Fatal("expected out-of-bounds catalog check to fail")
 	}
+
+	badNarrative := filepath.Join(dir, "bad_narrative.json")
+	if err := os.WriteFile(badNarrative, []byte(`{"source_system_id":"s","reviewed_source_revision":"abc","assets":[{"id":"a1","narrative":{"stated_purpose":"Serve users"},"sources":[{"path":"app/flow.rb","start_line":1,"end_line":2}]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verify.VerifyCatalog(badNarrative, dir); err == nil {
+		t.Fatal("expected narrative missing promise to fail VerifyCatalog")
+	}
 }

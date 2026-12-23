@@ -346,14 +346,27 @@ func VerifyDiagrams(dir, outDir string, checkOnly bool) (DiagramReport, error) {
 }
 
 type catalogDoc struct {
-	SourceSystemID         string         `json:"source_system_id"`
-	ReviewedSourceRevision string         `json:"reviewed_source_revision"`
-	Assets                 []catalogAsset `json:"assets"`
+	SourceSystemID         string             `json:"source_system_id"`
+	ReviewedSourceRevision string             `json:"reviewed_source_revision"`
+	Narrative              *catalogNarrative  `json:"narrative,omitempty"`
+	Domains                []catalogDomain    `json:"domains,omitempty"`
+	Assets                 []catalogAsset     `json:"assets"`
+}
+
+type catalogNarrative struct {
+	StatedPurpose string `json:"stated_purpose"`
+	Promise       string `json:"promise"`
+}
+
+type catalogDomain struct {
+	ID        string            `json:"id"`
+	Narrative *catalogNarrative `json:"narrative,omitempty"`
 }
 
 type catalogAsset struct {
-	ID      string          `json:"id"`
-	Sources []catalogSource `json:"sources"`
+	ID        string            `json:"id"`
+	Narrative *catalogNarrative `json:"narrative,omitempty"`
+	Sources   []catalogSource   `json:"sources"`
 }
 
 type catalogSource struct {
@@ -378,7 +391,20 @@ func VerifyCatalog(catalogPath, rootDir string) (int, error) {
 
 	var checked int
 	var errs []string
+	checkNarrative := func(scope string, n *catalogNarrative) {
+		if n == nil {
+			return
+		}
+		if strings.TrimSpace(n.StatedPurpose) == "" || strings.TrimSpace(n.Promise) == "" {
+			errs = append(errs, fmt.Sprintf("%s: narrative requires non-empty stated_purpose and promise", scope))
+		}
+	}
+	checkNarrative("catalog", doc.Narrative)
+	for _, d := range doc.Domains {
+		checkNarrative("domain/"+d.ID, d.Narrative)
+	}
 	for _, asset := range doc.Assets {
+		checkNarrative(asset.ID, asset.Narrative)
 		for _, src := range asset.Sources {
 			checked++
 			full := filepath.Join(rootDir, filepath.FromSlash(src.Path))
