@@ -27,6 +27,8 @@ type NarrativeContract struct {
 	StatedPurpose        string   `json:"stated_purpose"`
 	Promise              string   `json:"promise"`
 	ConsequenceIfBroken  *string  `json:"consequence_if_broken,omitempty"`
+	Assumptions          []string `json:"assumptions,omitempty"`
+	NonGoals             []string `json:"non_goals,omitempty"`
 	AcceptableInterrupts []string `json:"acceptable_interrupts,omitempty"`
 	DialoguePrompt       *string  `json:"dialogue_prompt,omitempty"`
 	OwnerRole            *string  `json:"owner_role,omitempty"`
@@ -64,13 +66,15 @@ type Domain struct {
 }
 
 type Asset struct {
-	ID        string             `json:"id"`
-	Type      string             `json:"type"`
-	Name      string             `json:"name"`
-	DomainID  string             `json:"domain_id"`
-	Lifecycle string             `json:"lifecycle"`
-	Narrative *NarrativeContract `json:"narrative,omitempty"`
-	Sources   []Source           `json:"sources"`
+	ID            string             `json:"id"`
+	Type          string             `json:"type"`
+	Name          string             `json:"name"`
+	DomainID      string             `json:"domain_id"`
+	Lifecycle     string             `json:"lifecycle"`
+	Narrative     *NarrativeContract `json:"narrative,omitempty"`
+	ParentAssetID *string            `json:"parent_asset_id,omitempty"`
+	Composes      []string           `json:"composes,omitempty"`
+	Sources       []Source           `json:"sources"`
 }
 
 type Source struct {

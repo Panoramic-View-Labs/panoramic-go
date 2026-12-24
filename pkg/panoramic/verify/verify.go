@@ -354,8 +354,10 @@ type catalogDoc struct {
 }
 
 type catalogNarrative struct {
-	StatedPurpose string `json:"stated_purpose"`
-	Promise       string `json:"promise"`
+	StatedPurpose string   `json:"stated_purpose"`
+	Promise       string   `json:"promise"`
+	Assumptions   []string `json:"assumptions,omitempty"`
+	NonGoals      []string `json:"non_goals,omitempty"`
 }
 
 type catalogDomain struct {
@@ -397,6 +399,18 @@ func VerifyCatalog(catalogPath, rootDir string) (int, error) {
 		}
 		if strings.TrimSpace(n.StatedPurpose) == "" || strings.TrimSpace(n.Promise) == "" {
 			errs = append(errs, fmt.Sprintf("%s: narrative requires non-empty stated_purpose and promise", scope))
+		}
+		for _, a := range n.Assumptions {
+			if strings.TrimSpace(a) == "" {
+				errs = append(errs, fmt.Sprintf("%s: narrative assumptions must be non-empty strings", scope))
+				break
+			}
+		}
+		for _, ng := range n.NonGoals {
+			if strings.TrimSpace(ng) == "" {
+				errs = append(errs, fmt.Sprintf("%s: narrative non_goals must be non-empty strings", scope))
+				break
+			}
 		}
 	}
 	checkNarrative("catalog", doc.Narrative)
