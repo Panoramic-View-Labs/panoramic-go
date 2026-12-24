@@ -53,4 +53,10 @@ func TestComputeDetectsMatchedDeadShadowAndOpenPairs(t *testing.T) {
 	if len(rep.OpenPairs) != 2 {
 		t.Fatalf("expected 2 open pairs (p-boot, p-shadow), got %#v", rep.OpenPairs)
 	}
+	if rep.FlowVariety.ClosedPairs != 2 || rep.FlowVariety.OpenWIP != 2 {
+		t.Fatalf("expected FlowVariety closed=2 open_wip=2, got %#v", rep.FlowVariety)
+	}
+	if len(rep.FlowVariety.BoundaryRolesObserved) != 3 {
+		t.Fatalf("expected 3 distinct boundary roles (egress, error, ingress), got %#v", rep.FlowVariety.BoundaryRolesObserved)
+	}
 }

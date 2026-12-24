@@ -511,6 +511,9 @@ func runDiff(args []string) error {
 	}
 	fmt.Printf("panoramic diff: cohort=%s events=%d matched_nodes=%d dead_branches=%d shadow_paths=%d open_pairs=%d\n",
 		rep.CohortFilter, rep.EventsProcessed, len(rep.MatchedNodes), len(rep.DeadBranches), len(rep.ShadowPaths), len(rep.OpenPairs))
+	fmt.Printf("  flow_variety:  closed_pairs=%d open_wip=%d roles=%d [%s] trace_links=%d uncataloged_edges=%d\n",
+		rep.FlowVariety.ClosedPairs, rep.FlowVariety.OpenWIP, len(rep.FlowVariety.BoundaryRolesObserved),
+		strings.Join(rep.FlowVariety.BoundaryRolesObserved, ","), rep.FlowVariety.TraceContextLinked, rep.FlowVariety.UncatalogedEdges)
 	if len(rep.DeadBranches) > 0 {
 		fmt.Printf("  dead_branches: %s\n", strings.Join(rep.DeadBranches, ", "))
 	}

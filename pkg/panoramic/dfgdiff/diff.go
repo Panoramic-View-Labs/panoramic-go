@@ -27,22 +27,33 @@ type OpenPairSummary struct {
 	Checkpoint string `json:"checkpoint"`
 }
 
+// FlowVarietyMetrics summarizes Ashby Requisite Variety, Little's Law WIP, and Hyrum edge coupling.
+type FlowVarietyMetrics struct {
+	ClosedPairs           int      `json:"closed_pairs"`
+	OpenWIP               int      `json:"open_wip"`
+	BoundaryRolesObserved []string `json:"boundary_roles_observed"`
+	CohortsObserved       []string `json:"cohorts_observed"`
+	TraceContextLinked    int      `json:"trace_context_linked"`
+	UncatalogedEdges      int      `json:"uncataloged_edges"`
+}
+
 // Report captures static-vs-runtime DFG conformance between authored contracts and telemetry.
 type Report struct {
-	CohortFilter    string            `json:"cohort_filter"`
-	EventsProcessed int               `json:"events_processed"`
-	StaticNodes     []string          `json:"static_nodes"`
-	RuntimeNodes    []string          `json:"runtime_nodes"`
-	StaticEdges     []Edge            `json:"static_edges"`
-	RuntimeEdges    []Edge            `json:"runtime_edges"`
-	MatchedNodes    []string          `json:"matched_nodes"`
-	MatchedEdges    []Edge            `json:"matched_edges"`
-	DeadBranches    []string          `json:"dead_branches"`
-	DeadEdges       []Edge            `json:"dead_edges"`
-	ShadowPaths     []string          `json:"shadow_paths"`
-	ShadowEdges     []Edge            `json:"shadow_edges"`
-	OpenPairs       []OpenPairSummary `json:"open_pairs"`
-	Interrupts      map[string]int    `json:"interrupts"`
+	CohortFilter    string             `json:"cohort_filter"`
+	EventsProcessed int                `json:"events_processed"`
+	StaticNodes     []string           `json:"static_nodes"`
+	RuntimeNodes    []string           `json:"runtime_nodes"`
+	StaticEdges     []Edge             `json:"static_edges"`
+	RuntimeEdges    []Edge             `json:"runtime_edges"`
+	MatchedNodes    []string           `json:"matched_nodes"`
+	MatchedEdges    []Edge             `json:"matched_edges"`
+	DeadBranches    []string           `json:"dead_branches"`
+	DeadEdges       []Edge             `json:"dead_edges"`
+	ShadowPaths     []string           `json:"shadow_paths"`
+	ShadowEdges     []Edge             `json:"shadow_edges"`
+	OpenPairs       []OpenPairSummary  `json:"open_pairs"`
+	Interrupts      map[string]int     `json:"interrupts"`
+	FlowVariety     FlowVarietyMetrics `json:"flow_variety"`
 }
 
 // Options configures a static-vs-runtime conformance diff run.
@@ -68,18 +79,22 @@ type catalogAsset struct {
 }
 
 type rawEvent struct {
-	JourneyID    string `json:"journey_id"`
-	MatchID      string `json:"match_id"`
-	RunID        string `json:"run_id"`
-	QARunID      string `json:"qa_run_id"`
-	WorkflowID   string `json:"workflow_id"`
-	Cohort       string `json:"cohort"`
-	CheckpointID string `json:"checkpoint_id"`
-	NodeID       string `json:"node_id"`
-	Kind         string `json:"kind"`
-	Role         string `json:"role"`
-	PairID       string `json:"pair_id"`
-	NarrativeRef string `json:"narrative_ref"`
+	JourneyID     string `json:"journey_id"`
+	MatchID       string `json:"match_id"`
+	RunID         string `json:"run_id"`
+	ParentRunID   string `json:"parent_run_id"`
+	CorrelationID string `json:"correlation_id"`
+	TraceID       string `json:"trace_id"`
+	TraceParent   string `json:"traceparent"`
+	QARunID       string `json:"qa_run_id"`
+	WorkflowID    string `json:"workflow_id"`
+	Cohort        string `json:"cohort"`
+	CheckpointID  string `json:"checkpoint_id"`
+	NodeID        string `json:"node_id"`
+	Kind          string `json:"kind"`
+	Role          string `json:"role"`
+	PairID        string `json:"pair_id"`
+	NarrativeRef  string `json:"narrative_ref"`
 	Extensions   *struct {
 		NarrativeRef string `json:"narrative_ref"`
 	} `json:"extensions"`
@@ -219,6 +234,9 @@ func Compute(opts Options) (Report, error) {
 	openPairs := make(map[string]OpenPairSummary)
 	closedPairs := make(map[string]bool)
 	interrupts := make(map[string]int)
+	rolesObserved := make(map[string]bool)
+	cohortsObserved := make(map[string]bool)
+	traceContextLinked := 0
 	eventsProcessed := 0
 
 	scanner := bufio.NewScanner(reader)
@@ -245,6 +263,10 @@ func Compute(opts Options) (Report, error) {
 		}
 
 		eventsProcessed++
+		cohortsObserved[evCohort] = true
+		if firstNonEmpty(ev.CorrelationID, ev.TraceParent, ev.TraceID, ev.ParentRunID) != "" {
+			traceContextLinked++
+		}
 		node := canonicalNode(ev)
 		if node != "" {
 			runtimeNodeSet[node] = true
@@ -290,6 +312,9 @@ func Compute(opts Options) (Report, error) {
 			if role == "" {
 				role = strings.TrimSpace(ev.Boundary.Role)
 			}
+		}
+		if role != "" {
+			rolesObserved[role] = true
 		}
 		if pairID != "" {
 			switch role {
@@ -409,6 +434,14 @@ func Compute(opts Options) (Report, error) {
 	sort.Slice(rep.OpenPairs, func(i, j int) bool {
 		return rep.OpenPairs[i].PairID < rep.OpenPairs[j].PairID
 	})
+	rep.FlowVariety = FlowVarietyMetrics{
+		ClosedPairs:           len(closedPairs),
+		OpenWIP:               len(openPairs),
+		BoundaryRolesObserved: sortedKeys(rolesObserved),
+		CohortsObserved:       sortedKeys(cohortsObserved),
+		TraceContextLinked:    traceContextLinked,
+		UncatalogedEdges:      len(rep.ShadowEdges),
+	}
 	return rep, nil
 }
 
