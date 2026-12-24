@@ -15,6 +15,7 @@ import (
 
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/catalogexport"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/dfgdiff"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/otlpproject"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/pgingest"
@@ -53,6 +54,10 @@ func main() {
 		if err := runCatalogExport(os.Args[2:]); err != nil {
 			fatal(err)
 		}
+	case "diff":
+		if err := runDiff(os.Args[2:]); err != nil {
+			fatal(err)
+		}
 	case "verify":
 		if err := runVerify(os.Args[2:]); err != nil {
 			fatal(err)
@@ -80,6 +85,7 @@ Commands:
   otel-project    Project OTLP resourceSpans JSON/JSONL carrying panoramic.* to panoramic.event.v1
   sweep           Emit dead-man timeout interrupts for open ingress pairs older than -ttl
   catalog-export  Synthesize candidate panoramic.catalog.v1 from Groma C4 + Graphify AST
+  diff            Diff static catalog / Groma flows against runtime JSONL DFG
   verify          Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
   env             Print active Panoramic carrier context from environment variables`)
 }
@@ -474,6 +480,49 @@ func runCatalogExport(args []string) error {
 	}
 	_, err = os.Stdout.Write(raw)
 	return err
+}
+
+func runDiff(args []string) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	catalogPath := fs.String("catalog", "", "panoramic.catalog.v1 JSON file")
+	eventsPath := fs.String("events", "", "runtime panoramic.event.v1 JSONL file (defaults to stdin)")
+	root := fs.String("root", "", "optional repository root containing groma/ flows")
+	cohort := fs.String("cohort", "all", "cohort filter (all, operational, or control)")
+	asJSON := fs.Bool("json", false, "emit JSON diff report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rep, err := dfgdiff.Compute(dfgdiff.Options{
+		CatalogPath: *catalogPath,
+		EventsPath:  *eventsPath,
+		RootDir:     *root,
+		Cohort:      *cohort,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(enc))
+		return nil
+	}
+	fmt.Printf("panoramic diff: cohort=%s events=%d matched_nodes=%d dead_branches=%d shadow_paths=%d open_pairs=%d\n",
+		rep.CohortFilter, rep.EventsProcessed, len(rep.MatchedNodes), len(rep.DeadBranches), len(rep.ShadowPaths), len(rep.OpenPairs))
+	if len(rep.DeadBranches) > 0 {
+		fmt.Printf("  dead_branches: %s\n", strings.Join(rep.DeadBranches, ", "))
+	}
+	if len(rep.ShadowPaths) > 0 {
+		fmt.Printf("  shadow_paths:  %s\n", strings.Join(rep.ShadowPaths, ", "))
+	}
+	if len(rep.OpenPairs) > 0 {
+		for _, p := range rep.OpenPairs {
+			fmt.Printf("  open_pair:     %s (workflow=%s checkpoint=%s)\n", p.PairID, p.WorkflowID, p.Checkpoint)
+		}
+	}
+	return nil
 }
 
 func runEnv(args []string) error {

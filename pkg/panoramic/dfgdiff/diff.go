@@ -1,0 +1,410 @@
+package dfgdiff
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Edge represents a directed transition between two process or checkpoint nodes.
+type Edge struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Count int    `json:"count,omitempty"`
+}
+
+// OpenPairSummary summarizes an ingress boundary lacking terminal closure in the runtime stream.
+type OpenPairSummary struct {
+	PairID     string `json:"pair_id"`
+	JourneyID  string `json:"journey_id"`
+	WorkflowID string `json:"workflow_id"`
+	Checkpoint string `json:"checkpoint"`
+}
+
+// Report captures static-vs-runtime DFG conformance between authored contracts and telemetry.
+type Report struct {
+	CohortFilter    string            `json:"cohort_filter"`
+	EventsProcessed int               `json:"events_processed"`
+	StaticNodes     []string          `json:"static_nodes"`
+	RuntimeNodes    []string          `json:"runtime_nodes"`
+	StaticEdges     []Edge            `json:"static_edges"`
+	RuntimeEdges    []Edge            `json:"runtime_edges"`
+	MatchedNodes    []string          `json:"matched_nodes"`
+	MatchedEdges    []Edge            `json:"matched_edges"`
+	DeadBranches    []string          `json:"dead_branches"`
+	DeadEdges       []Edge            `json:"dead_edges"`
+	ShadowPaths     []string          `json:"shadow_paths"`
+	ShadowEdges     []Edge            `json:"shadow_edges"`
+	OpenPairs       []OpenPairSummary `json:"open_pairs"`
+	Interrupts      map[string]int    `json:"interrupts"`
+}
+
+// Options configures a static-vs-runtime conformance diff run.
+type Options struct {
+	CatalogPath string
+	EventsPath  string
+	RootDir     string
+	Cohort      string
+}
+
+type catalogDoc struct {
+	Assets []catalogAsset `json:"assets"`
+}
+
+type catalogAsset struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	ParentAssetID *string  `json:"parent_asset_id"`
+	Composes      []string `json:"composes"`
+}
+
+type rawEvent struct {
+	JourneyID    string `json:"journey_id"`
+	MatchID      string `json:"match_id"`
+	RunID        string `json:"run_id"`
+	QARunID      string `json:"qa_run_id"`
+	WorkflowID   string `json:"workflow_id"`
+	Cohort       string `json:"cohort"`
+	CheckpointID string `json:"checkpoint_id"`
+	NodeID       string `json:"node_id"`
+	Kind         string `json:"kind"`
+	Role         string `json:"role"`
+	PairID       string `json:"pair_id"`
+	Boundary     *struct {
+		PairID string `json:"pair_id"`
+		Role   string `json:"role"`
+	} `json:"boundary"`
+	Interrupt *struct {
+		Kind string `json:"kind"`
+	} `json:"interrupt"`
+	ErrorCode string `json:"error_code"`
+}
+
+var gromaFlowRe = regexp.MustCompile(`([A-Za-z0-9_./-]+)\s*(?:->|→)\s*([A-Za-z0-9_./-]+)`)
+
+func normalizeID(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "workflow/")
+	s = strings.TrimPrefix(s, "gate/")
+	s = strings.TrimPrefix(s, "system/")
+	return strings.ToLower(s)
+}
+
+func aliasVariants(s string) []string {
+	n := normalizeID(s)
+	out := []string{n}
+	if strings.Contains(n, "-") {
+		out = append(out, strings.ReplaceAll(n, "-", "."))
+	}
+	if strings.Contains(n, ".") {
+		out = append(out, strings.ReplaceAll(n, ".", "-"))
+	}
+	return out
+}
+
+func canonicalNode(ev rawEvent) string {
+	wf := strings.TrimSpace(ev.WorkflowID)
+	cp := strings.TrimSpace(ev.CheckpointID)
+	if cp == "" {
+		cp = strings.TrimSpace(ev.NodeID)
+	}
+	if cp == "" {
+		cp = strings.TrimSpace(ev.Kind)
+	}
+	if wf != "" {
+		return normalizeID(wf)
+	}
+	return normalizeID(cp)
+}
+
+// Compute builds a static-vs-runtime Directly-Follows Graph conformance Report.
+func Compute(opts Options) (Report, error) {
+	cohort := strings.TrimSpace(opts.Cohort)
+	if cohort == "" {
+		cohort = "all"
+	}
+
+	staticNodeSet := make(map[string]bool)
+	staticEdgeSet := make(map[[2]string]bool)
+
+	if strings.TrimSpace(opts.CatalogPath) != "" {
+		raw, err := os.ReadFile(opts.CatalogPath)
+		if err != nil {
+			return Report{}, fmt.Errorf("read catalog %s: %w", opts.CatalogPath, err)
+		}
+		var doc catalogDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return Report{}, fmt.Errorf("parse catalog %s: %w", opts.CatalogPath, err)
+		}
+		for _, a := range doc.Assets {
+			id := normalizeID(a.ID)
+			if id != "" {
+				staticNodeSet[id] = true
+			}
+			if a.ParentAssetID != nil && strings.TrimSpace(*a.ParentAssetID) != "" {
+				p := normalizeID(*a.ParentAssetID)
+				staticNodeSet[p] = true
+				if id != "" {
+					staticEdgeSet[[2]string{p, id}] = true
+				}
+			}
+			for _, child := range a.Composes {
+				c := normalizeID(child)
+				if c != "" && id != "" {
+					staticNodeSet[c] = true
+					staticEdgeSet[[2]string{id, c}] = true
+				}
+			}
+		}
+	}
+
+	if strings.TrimSpace(opts.RootDir) != "" {
+		gromaDir := filepath.Join(opts.RootDir, "groma", "systems")
+		if info, err := os.Stat(gromaDir); err == nil && info.IsDir() {
+			_ = filepath.WalkDir(gromaDir, func(p string, d os.DirEntry, wErr error) error {
+				if wErr != nil || d.IsDir() || filepath.Ext(p) != ".md" {
+					return nil
+				}
+				body, rErr := os.ReadFile(p)
+				if rErr != nil {
+					return nil
+				}
+				for _, m := range gromaFlowRe.FindAllStringSubmatch(string(body), -1) {
+					from, to := normalizeID(m[1]), normalizeID(m[2])
+					if from != "" && to != "" && from != to {
+						staticNodeSet[from] = true
+						staticNodeSet[to] = true
+						staticEdgeSet[[2]string{from, to}] = true
+					}
+				}
+				return nil
+			})
+		}
+	}
+
+	var reader io.Reader
+	if strings.TrimSpace(opts.EventsPath) != "" {
+		f, err := os.Open(opts.EventsPath)
+		if err != nil {
+			return Report{}, fmt.Errorf("open events %s: %w", opts.EventsPath, err)
+		}
+		defer f.Close()
+		reader = f
+	} else {
+		reader = os.Stdin
+	}
+
+	runtimeNodeSet := make(map[string]bool)
+	runtimeEdgeCounts := make(map[[2]string]int)
+	lastNodeByRun := make(map[string]string)
+	openPairs := make(map[string]OpenPairSummary)
+	closedPairs := make(map[string]bool)
+	interrupts := make(map[string]int)
+	eventsProcessed := 0
+
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ev rawEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		evCohort := strings.TrimSpace(ev.Cohort)
+		if evCohort == "" {
+			if strings.TrimSpace(ev.QARunID) != "" {
+				evCohort = "control"
+			} else {
+				evCohort = "operational"
+			}
+		}
+		if cohort != "all" && evCohort != cohort {
+			continue
+		}
+
+		eventsProcessed++
+		node := canonicalNode(ev)
+		if node != "" {
+			runtimeNodeSet[node] = true
+			runKey := ev.RunID
+			if runKey == "" {
+				runKey = ev.QARunID
+			}
+			if runKey == "" {
+				runKey = ev.JourneyID
+			}
+			if runKey == "" {
+				runKey = ev.MatchID
+			}
+			if prev, ok := lastNodeByRun[runKey]; ok && prev != "" && prev != node {
+				runtimeEdgeCounts[[2]string{prev, node}]++
+			}
+			lastNodeByRun[runKey] = node
+		}
+
+		pairID := strings.TrimSpace(ev.PairID)
+		role := strings.TrimSpace(ev.Role)
+		if ev.Boundary != nil {
+			if pairID == "" {
+				pairID = strings.TrimSpace(ev.Boundary.PairID)
+			}
+			if role == "" {
+				role = strings.TrimSpace(ev.Boundary.Role)
+			}
+		}
+		if pairID != "" {
+			switch role {
+			case "ingress":
+				if !closedPairs[pairID] {
+					jID := ev.JourneyID
+					if jID == "" {
+						jID = ev.MatchID
+					}
+					openPairs[pairID] = OpenPairSummary{
+						PairID:     pairID,
+						JourneyID:  jID,
+						WorkflowID: node,
+						Checkpoint: firstNonEmpty(ev.CheckpointID, ev.NodeID, ev.Kind),
+					}
+				}
+			case "egress", "error", "interrupt", "exception":
+				closedPairs[pairID] = true
+				delete(openPairs, pairID)
+			}
+		}
+
+		if ev.Interrupt != nil && strings.TrimSpace(ev.Interrupt.Kind) != "" {
+			interrupts[strings.TrimSpace(ev.Interrupt.Kind)]++
+		} else if role == "interrupt" || role == "exception" || role == "error" {
+			key := firstNonEmpty(ev.ErrorCode, role)
+			interrupts[key]++
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return Report{}, err
+	}
+
+	// Build normalized lookup including dot/hyphen aliases so workflow/turn-action matches turn.action.
+	hasStaticMatch := func(node string) bool {
+		for _, v := range aliasVariants(node) {
+			if staticNodeSet[v] {
+				return true
+			}
+		}
+		return false
+	}
+	hasRuntimeMatch := func(node string) bool {
+		for _, v := range aliasVariants(node) {
+			if runtimeNodeSet[v] {
+				return true
+			}
+		}
+		return false
+	}
+	hasStaticEdgeMatch := func(from, to string) bool {
+		for _, fv := range aliasVariants(from) {
+			for _, tv := range aliasVariants(to) {
+				if staticEdgeSet[[2]string{fv, tv}] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasRuntimeEdgeMatch := func(from, to string) bool {
+		for _, fv := range aliasVariants(from) {
+			for _, tv := range aliasVariants(to) {
+				if runtimeEdgeCounts[[2]string{fv, tv}] > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	rep := Report{
+		CohortFilter:    cohort,
+		EventsProcessed: eventsProcessed,
+		StaticNodes:     sortedKeys(staticNodeSet),
+		RuntimeNodes:    sortedKeys(runtimeNodeSet),
+		Interrupts:      interrupts,
+	}
+
+	for _, n := range rep.StaticNodes {
+		if hasRuntimeMatch(n) {
+			rep.MatchedNodes = append(rep.MatchedNodes, n)
+		} else {
+			rep.DeadBranches = append(rep.DeadBranches, n)
+		}
+	}
+	for _, n := range rep.RuntimeNodes {
+		if !hasStaticMatch(n) {
+			rep.ShadowPaths = append(rep.ShadowPaths, n)
+		}
+	}
+	for k := range staticEdgeSet {
+		e := Edge{From: k[0], To: k[1]}
+		rep.StaticEdges = append(rep.StaticEdges, e)
+		if hasRuntimeEdgeMatch(k[0], k[1]) {
+			rep.MatchedEdges = append(rep.MatchedEdges, e)
+		} else {
+			rep.DeadEdges = append(rep.DeadEdges, e)
+		}
+	}
+	for k, cnt := range runtimeEdgeCounts {
+		e := Edge{From: k[0], To: k[1], Count: cnt}
+		rep.RuntimeEdges = append(rep.RuntimeEdges, e)
+		if !hasStaticEdgeMatch(k[0], k[1]) {
+			rep.ShadowEdges = append(rep.ShadowEdges, e)
+		}
+	}
+	for _, p := range openPairs {
+		rep.OpenPairs = append(rep.OpenPairs, p)
+	}
+
+	sortEdges(rep.StaticEdges)
+	sortEdges(rep.RuntimeEdges)
+	sortEdges(rep.MatchedEdges)
+	sortEdges(rep.DeadEdges)
+	sortEdges(rep.ShadowEdges)
+	sort.Slice(rep.OpenPairs, func(i, j int) bool {
+		return rep.OpenPairs[i].PairID < rep.OpenPairs[j].PairID
+	})
+	return rep, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortEdges(edges []Edge) {
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].From != edges[j].From {
+			return edges[i].From < edges[j].From
+		}
+		return edges[i].To < edges[j].To
+	})
+}
