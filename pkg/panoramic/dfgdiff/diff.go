@@ -62,6 +62,9 @@ type catalogAsset struct {
 	Name          string   `json:"name"`
 	ParentAssetID *string  `json:"parent_asset_id"`
 	Composes      []string `json:"composes"`
+	Narrative     *struct {
+		NarrativeID string `json:"narrative_id"`
+	} `json:"narrative"`
 }
 
 type rawEvent struct {
@@ -76,7 +79,11 @@ type rawEvent struct {
 	Kind         string `json:"kind"`
 	Role         string `json:"role"`
 	PairID       string `json:"pair_id"`
-	Boundary     *struct {
+	NarrativeRef string `json:"narrative_ref"`
+	Extensions   *struct {
+		NarrativeRef string `json:"narrative_ref"`
+	} `json:"extensions"`
+	Boundary *struct {
 		PairID string `json:"pair_id"`
 		Role   string `json:"role"`
 	} `json:"boundary"`
@@ -93,6 +100,7 @@ func normalizeID(raw string) string {
 	s = strings.TrimPrefix(s, "workflow/")
 	s = strings.TrimPrefix(s, "gate/")
 	s = strings.TrimPrefix(s, "system/")
+	s = strings.TrimPrefix(s, "narrative/")
 	return strings.ToLower(s)
 }
 
@@ -132,6 +140,7 @@ func Compute(opts Options) (Report, error) {
 
 	staticNodeSet := make(map[string]bool)
 	staticEdgeSet := make(map[[2]string]bool)
+	narrativeToAsset := make(map[string]string)
 
 	if strings.TrimSpace(opts.CatalogPath) != "" {
 		raw, err := os.ReadFile(opts.CatalogPath)
@@ -146,6 +155,9 @@ func Compute(opts Options) (Report, error) {
 			id := normalizeID(a.ID)
 			if id != "" {
 				staticNodeSet[id] = true
+				if a.Narrative != nil && strings.TrimSpace(a.Narrative.NarrativeID) != "" {
+					narrativeToAsset[normalizeID(a.Narrative.NarrativeID)] = id
+				}
 			}
 			if a.ParentAssetID != nil && strings.TrimSpace(*a.ParentAssetID) != "" {
 				p := normalizeID(*a.ParentAssetID)
@@ -201,6 +213,7 @@ func Compute(opts Options) (Report, error) {
 	}
 
 	runtimeNodeSet := make(map[string]bool)
+	runtimeObservedSignals := make(map[string]bool)
 	runtimeEdgeCounts := make(map[[2]string]int)
 	lastNodeByRun := make(map[string]string)
 	openPairs := make(map[string]OpenPairSummary)
@@ -235,6 +248,23 @@ func Compute(opts Options) (Report, error) {
 		node := canonicalNode(ev)
 		if node != "" {
 			runtimeNodeSet[node] = true
+			runtimeObservedSignals[node] = true
+			if nRef := firstNonEmpty(ev.NarrativeRef, func() string {
+				if ev.Extensions != nil {
+					return ev.Extensions.NarrativeRef
+				}
+				return ""
+			}()); nRef != "" {
+				normRef := normalizeID(nRef)
+				if mapped, ok := narrativeToAsset[normRef]; ok {
+					runtimeObservedSignals[mapped] = true
+				}
+			}
+			for _, candidate := range []string{ev.CheckpointID, ev.NodeID, ev.Kind} {
+				if norm := normalizeID(candidate); norm != "" {
+					runtimeObservedSignals[norm] = true
+				}
+			}
 			runKey := ev.RunID
 			if runKey == "" {
 				runKey = ev.QARunID
@@ -304,7 +334,7 @@ func Compute(opts Options) (Report, error) {
 	}
 	hasRuntimeMatch := func(node string) bool {
 		for _, v := range aliasVariants(node) {
-			if runtimeNodeSet[v] {
+			if runtimeObservedSignals[v] {
 				return true
 			}
 		}
