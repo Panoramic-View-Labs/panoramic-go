@@ -59,4 +59,8 @@ func TestComputeDetectsMatchedDeadShadowAndOpenPairs(t *testing.T) {
 	if len(rep.FlowVariety.BoundaryRolesObserved) != 3 {
 		t.Fatalf("expected 3 distinct boundary roles (egress, error, ingress), got %#v", rep.FlowVariety.BoundaryRolesObserved)
 	}
+	hints := RemediationHints(rep)
+	if len(hints) != 3 {
+		t.Fatalf("expected 3 actionable hints (open_pairs, hyrum_drift, dead_branches), got %#v", hints)
+	}
 }

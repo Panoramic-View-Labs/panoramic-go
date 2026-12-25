@@ -525,6 +525,9 @@ func runDiff(args []string) error {
 			fmt.Printf("  open_pair:     %s (workflow=%s checkpoint=%s)\n", p.PairID, p.WorkflowID, p.Checkpoint)
 		}
 	}
+	for _, h := range dfgdiff.RemediationHints(rep) {
+		fmt.Printf("  fix_hint:      %s\n", h)
+	}
 	return nil
 }
 

@@ -471,3 +471,18 @@ func sortEdges(edges []Edge) {
 		return edges[i].To < edges[j].To
 	})
 }
+
+// RemediationHints returns actionable fix hints aligned with concrete diff findings.
+func RemediationHints(rep Report) []string {
+	var hints []string
+	if len(rep.OpenPairs) > 0 {
+		hints = append(hints, "open_pairs: close each hanging ingress pair with egress/error/interrupt or a timeout sweeper")
+	}
+	if rep.FlowVariety.UncatalogedEdges > 0 || len(rep.ShadowPaths) > 0 {
+		hints = append(hints, "hyrum_drift: register observed runtime paths in panoramic.catalog.v1 or isolate behind an ACL seam")
+	}
+	if len(rep.DeadBranches) > 0 {
+		hints = append(hints, "dead_branches: confirm cohort/flag activation or prune obsolete nodes from panoramic.catalog.v1")
+	}
+	return hints
+}
