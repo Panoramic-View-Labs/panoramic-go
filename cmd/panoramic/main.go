@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/audit"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/catalogexport"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/dfgdiff"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
@@ -63,6 +64,10 @@ func main() {
 		if err := runDiff(os.Args[2:]); err != nil {
 			fatal(err)
 		}
+	case "audit":
+		if err := runAudit(os.Args[2:]); err != nil {
+			fatal(err)
+		}
 	case "verify":
 		if err := runVerify(os.Args[2:]); err != nil {
 			fatal(err)
@@ -92,6 +97,7 @@ Commands:
   sweep           Emit dead-man timeout interrupts for open ingress pairs older than -ttl
   catalog-export  Synthesize candidate panoramic.catalog.v1 from Groma C4 + Graphify AST
   diff            Diff static catalog / Groma flows against runtime JSONL DFG
+  audit           Scan legacy codebase + runtime pre-flight hazards deterministically
   verify          Verify Z3 SMT proofs, D2/DOT diagrams, or catalog source-line anchors
   env             Print active Panoramic carrier context from environment variables`)
 }
@@ -494,15 +500,17 @@ func runDiff(args []string) error {
 	eventsPath := fs.String("events", "", "runtime panoramic.event.v1 JSONL file (defaults to stdin)")
 	root := fs.String("root", "", "optional repository root containing groma/ flows")
 	cohort := fs.String("cohort", "all", "cohort filter (all, operational, or control)")
+	compare := fs.String("compare", "", "optional dual-cohort parity comparison (<left>:<right>, e.g. control:operational)")
 	asJSON := fs.Bool("json", false, "emit JSON diff report")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	rep, err := dfgdiff.Compute(dfgdiff.Options{
-		CatalogPath: *catalogPath,
-		EventsPath:  *eventsPath,
-		RootDir:     *root,
-		Cohort:      *cohort,
+		CatalogPath:    *catalogPath,
+		EventsPath:     *eventsPath,
+		RootDir:        *root,
+		Cohort:         *cohort,
+		CompareCohorts: *compare,
 	})
 	if err != nil {
 		return err
@@ -541,8 +549,53 @@ func runDiff(args []string) error {
 				h.WorkflowID, h.ErrorCode, h.ExceptionType, loc, h.Count)
 		}
 	}
+	if rep.CohortComparison != nil {
+		fmt.Printf("  compare(%s vs %s): shared=%d only_%s=%d only_%s=%d\n",
+			rep.CohortComparison.LeftCohort, rep.CohortComparison.RightCohort,
+			len(rep.CohortComparison.SharedNodes),
+			rep.CohortComparison.LeftCohort, len(rep.CohortComparison.OnlyInLeft),
+			rep.CohortComparison.RightCohort, len(rep.CohortComparison.OnlyInRight))
+		if len(rep.CohortComparison.OnlyInRight) > 0 {
+			fmt.Printf("  only_%s:      %s\n", rep.CohortComparison.RightCohort, strings.Join(rep.CohortComparison.OnlyInRight, ", "))
+		}
+	}
 	for _, h := range dfgdiff.RemediationHints(rep) {
 		fmt.Printf("  fix_hint:      %s\n", h)
+	}
+	return nil
+}
+
+func runAudit(args []string) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	root := fs.String("root", ".", "repository root to audit")
+	preflight := fs.Bool("preflight", true, "include Docker Compose port and Colima pre-flight checks")
+	asJSON := fs.Bool("json", false, "emit JSON audit report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rep, err := audit.Run(audit.Options{
+		RootDir:   *root,
+		Preflight: *preflight,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(enc))
+		return nil
+	}
+	fmt.Printf("panoramic audit: root=%s findings=%d test_cases(active=%d commented=%d files=%d)\n",
+		rep.RootDir, len(rep.Findings), rep.TestHealth.ActiveCases, rep.TestHealth.CommentedCases, rep.TestHealth.Files)
+	for _, f := range rep.Findings {
+		loc := f.Path
+		if f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+		}
+		fmt.Printf("  [%s] %s (%s): %s\n", strings.ToUpper(f.Severity), f.Rule, loc, f.Summary)
 	}
 	return nil
 }

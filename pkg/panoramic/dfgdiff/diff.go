@@ -47,32 +47,43 @@ type FlowVarietyMetrics struct {
 	UncatalogedEdges      int      `json:"uncataloged_edges"`
 }
 
+// CohortComparison contrasts two cohorts in one event stream (e.g. control tests vs operational traffic).
+type CohortComparison struct {
+	LeftCohort  string   `json:"left_cohort"`
+	RightCohort string   `json:"right_cohort"`
+	SharedNodes []string `json:"shared_nodes"`
+	OnlyInLeft  []string `json:"only_in_left"`
+	OnlyInRight []string `json:"only_in_right"`
+}
+
 // Report captures static-vs-runtime DFG conformance between authored contracts and telemetry.
 type Report struct {
-	CohortFilter    string             `json:"cohort_filter"`
-	EventsProcessed int                `json:"events_processed"`
-	StaticNodes     []string           `json:"static_nodes"`
-	RuntimeNodes    []string           `json:"runtime_nodes"`
-	StaticEdges     []Edge             `json:"static_edges"`
-	RuntimeEdges    []Edge             `json:"runtime_edges"`
-	MatchedNodes    []string           `json:"matched_nodes"`
-	MatchedEdges    []Edge             `json:"matched_edges"`
-	DeadBranches    []string           `json:"dead_branches"`
-	DeadEdges       []Edge             `json:"dead_edges"`
-	ShadowPaths     []string           `json:"shadow_paths"`
-	ShadowEdges     []Edge             `json:"shadow_edges"`
-	OpenPairs       []OpenPairSummary  `json:"open_pairs"`
-	Interrupts      map[string]int     `json:"interrupts"`
-	FaultHotspots   []FaultHotspot     `json:"fault_hotspots,omitempty"`
-	FlowVariety     FlowVarietyMetrics `json:"flow_variety"`
+	CohortFilter     string             `json:"cohort_filter"`
+	EventsProcessed  int                `json:"events_processed"`
+	StaticNodes      []string           `json:"static_nodes"`
+	RuntimeNodes     []string           `json:"runtime_nodes"`
+	StaticEdges      []Edge             `json:"static_edges"`
+	RuntimeEdges     []Edge             `json:"runtime_edges"`
+	MatchedNodes     []string           `json:"matched_nodes"`
+	MatchedEdges     []Edge             `json:"matched_edges"`
+	DeadBranches     []string           `json:"dead_branches"`
+	DeadEdges        []Edge             `json:"dead_edges"`
+	ShadowPaths      []string           `json:"shadow_paths"`
+	ShadowEdges      []Edge             `json:"shadow_edges"`
+	OpenPairs        []OpenPairSummary  `json:"open_pairs"`
+	Interrupts       map[string]int     `json:"interrupts"`
+	FaultHotspots    []FaultHotspot     `json:"fault_hotspots,omitempty"`
+	CohortComparison *CohortComparison  `json:"cohort_comparison,omitempty"`
+	FlowVariety      FlowVarietyMetrics `json:"flow_variety"`
 }
 
 // Options configures a static-vs-runtime conformance diff run.
 type Options struct {
-	CatalogPath string
-	EventsPath  string
-	RootDir     string
-	Cohort      string
+	CatalogPath    string
+	EventsPath     string
+	RootDir        string
+	Cohort         string
+	CompareCohorts string // optional "<left>:<right>", e.g. "control:operational"
 }
 
 type catalogDoc struct {
@@ -257,6 +268,7 @@ func Compute(opts Options) (Report, error) {
 		lineno                                   int
 	}
 	hotspotCounts := make(map[hotspotKey]int)
+	nodesByCohort := make(map[string]map[string]bool)
 	rolesObserved := make(map[string]bool)
 	cohortsObserved := make(map[string]bool)
 	traceContextLinked := 0
@@ -280,6 +292,12 @@ func Compute(opts Options) (Report, error) {
 			} else {
 				evCohort = "operational"
 			}
+		}
+		if n := canonicalNode(ev); n != "" {
+			if nodesByCohort[evCohort] == nil {
+				nodesByCohort[evCohort] = make(map[string]bool)
+			}
+			nodesByCohort[evCohort][n] = true
 		}
 		if cohort != "all" && evCohort != cohort {
 			continue
@@ -500,6 +518,28 @@ func Compute(opts Options) (Report, error) {
 		}
 		return rep.FaultHotspots[i].Lineno < rep.FaultHotspots[j].Lineno
 	})
+	if pair := strings.TrimSpace(opts.CompareCohorts); pair != "" {
+		parts := strings.SplitN(pair, ":", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return Report{}, fmt.Errorf("invalid -compare %q (expected <left>:<right>, e.g. control:operational)", opts.CompareCohorts)
+		}
+		leftName, rightName := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+		leftSet, rightSet := nodesByCohort[leftName], nodesByCohort[rightName]
+		cmp := &CohortComparison{LeftCohort: leftName, RightCohort: rightName}
+		for _, n := range sortedKeys(leftSet) {
+			if rightSet[n] {
+				cmp.SharedNodes = append(cmp.SharedNodes, n)
+			} else {
+				cmp.OnlyInLeft = append(cmp.OnlyInLeft, n)
+			}
+		}
+		for _, n := range sortedKeys(rightSet) {
+			if !leftSet[n] {
+				cmp.OnlyInRight = append(cmp.OnlyInRight, n)
+			}
+		}
+		rep.CohortComparison = cmp
+	}
 	rep.FlowVariety = FlowVarietyMetrics{
 		ClosedPairs:           len(closedPairs),
 		OpenWIP:               len(openPairs),
@@ -543,6 +583,10 @@ func RemediationHints(rep Report) []string {
 	var hints []string
 	if len(rep.OpenPairs) > 0 {
 		hints = append(hints, "open_pairs: close each hanging ingress pair with egress/error/interrupt or a timeout sweeper")
+	}
+	if rep.CohortComparison != nil && len(rep.CohortComparison.OnlyInRight) > 0 {
+		hints = append(hints, fmt.Sprintf("untested_ops_paths: %s observed in %s with 0 coverage in %s",
+			strings.Join(rep.CohortComparison.OnlyInRight, ", "), rep.CohortComparison.RightCohort, rep.CohortComparison.LeftCohort))
 	}
 	if rep.FlowVariety.UncatalogedEdges > 0 || len(rep.ShadowPaths) > 0 {
 		hints = append(hints, "hyrum_drift: register observed runtime paths in panoramic.catalog.v1 or isolate behind an ACL seam")

@@ -67,3 +67,34 @@ func TestComputeDetectsMatchedDeadShadowAndOpenPairs(t *testing.T) {
 		t.Fatalf("expected 4 actionable hints (open_pairs, hyrum_drift, dead_branches, fault_hotspot), got %#v", hints)
 	}
 }
+
+func TestComputeComparesControlVsOperationalCohorts(t *testing.T) {
+	dir := t.TempDir()
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	events := `{"workflow_id":"sesjas","cohort":"control","pair_id":"c1","role":"ingress"}
+{"workflow_id":"sesjas","cohort":"control","pair_id":"c1","role":"egress"}
+{"workflow_id":"admin-backoffice","cohort":"operational","pair_id":"o1","role":"ingress"}
+{"workflow_id":"admin-backoffice","cohort":"operational","pair_id":"o1","role":"egress"}
+{"workflow_id":"feature-flag-switch","cohort":"operational","pair_id":"o2","role":"gate"}
+`
+	if err := os.WriteFile(eventsPath, []byte(events), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Compute(Options{
+		EventsPath:     eventsPath,
+		Cohort:         "all",
+		CompareCohorts: "control:operational",
+	})
+	if err != nil {
+		t.Fatalf("Compute with CompareCohorts failed: %v", err)
+	}
+	if rep.CohortComparison == nil {
+		t.Fatalf("expected CohortComparison, got nil")
+	}
+	if len(rep.CohortComparison.OnlyInLeft) != 1 || rep.CohortComparison.OnlyInLeft[0] != "sesjas" {
+		t.Fatalf("expected OnlyInLeft [sesjas], got %#v", rep.CohortComparison.OnlyInLeft)
+	}
+	if len(rep.CohortComparison.OnlyInRight) != 2 {
+		t.Fatalf("expected OnlyInRight [admin-backoffice feature-flag-switch], got %#v", rep.CohortComparison.OnlyInRight)
+	}
+}
