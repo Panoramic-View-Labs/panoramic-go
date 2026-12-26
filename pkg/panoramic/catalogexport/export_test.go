@@ -75,3 +75,48 @@ func TestExportCandidateCatalogIntersectsGromaAndGraphify(t *testing.T) {
 		t.Fatalf("VerifyCatalog failed checked=%d err=%v", checked, err)
 	}
 }
+
+func TestExportCandidateCatalogFallsBackToGraphifyWithoutGroma(t *testing.T) {
+	root := t.TempDir()
+
+	ctrlPath := filepath.Join(root, "app", "controllers", "submissions_controller.rb")
+	if err := os.MkdirAll(filepath.Dir(ctrlPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ctrlPath, []byte("class SubmissionsController\n  def create\n  end\nend\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	graphFile := filepath.Join(root, "graphify-out", "graph.json")
+	if err := os.MkdirAll(filepath.Dir(graphFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	graphJSON := `{
+		"nodes": [{"id":"n1","label":"create","_origin":"ast","source_file":"app/controllers/submissions_controller.rb","source_location":"L2"}],
+		"links": [{"source":"n1","target":"n2","confidence":"EXTRACTED","source_file":"app/controllers/submissions_controller.rb","source_location":"L3"}]
+	}`
+	if err := os.WriteFile(graphFile, []byte(graphJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cat, err := catalogexport.ExportCandidateCatalog(catalogexport.Options{RootDir: root, SystemID: "ccs", RepoName: "just3ws/ccs"})
+	if err != nil {
+		t.Fatalf("ExportCandidateCatalog fallback failed: %v", err)
+	}
+	if len(cat.Domains) != 1 || cat.Domains[0].ID != "app-controllers" || cat.Domains[0].DomainType != "graphify_directory" {
+		t.Fatalf("unexpected fallback domains: %+v", cat.Domains)
+	}
+	if len(cat.Assets) != 1 || cat.Assets[0].ID != "app-controllers-submissions-controller" {
+		t.Fatalf("unexpected fallback assets: %+v", cat.Assets)
+	}
+
+	outFile := filepath.Join(root, "catalog.json")
+	raw, _ := json.MarshalIndent(cat, "", "  ")
+	if err := os.WriteFile(outFile, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checked, err := verify.VerifyCatalog(outFile, root)
+	if err != nil || checked != 1 {
+		t.Fatalf("VerifyCatalog fallback failed checked=%d err=%v", checked, err)
+	}
+}

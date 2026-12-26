@@ -217,9 +217,12 @@ func ExportCandidateCatalog(opts Options) (Catalog, error) {
 		})
 	}
 
-	ensureDomain := func(domID string) {
+	ensureDomain := func(domID, domainType string) {
 		if domID == "" {
 			domID = systemID + "-core"
+		}
+		if domainType == "" {
+			domainType = "c4_container"
 		}
 		if !domainSeen[domID] {
 			domainSeen[domID] = true
@@ -227,7 +230,7 @@ func ExportCandidateCatalog(opts Options) (Catalog, error) {
 				ID:          domID,
 				CommunityID: systemID,
 				Name:        titleCase(domID),
-				DomainType:  "c4_container",
+				DomainType:  domainType,
 				Lifecycle:   "candidate",
 			})
 		}
@@ -257,7 +260,7 @@ func ExportCandidateCatalog(opts Options) (Catalog, error) {
 		if len(sources) == 0 {
 			continue
 		}
-		ensureDomain(c.Parent)
+		ensureDomain(c.Parent, "c4_container")
 		dialogue := fmt.Sprintf("Compare runtime boundary pairs and queue waits for %s against this candidate purpose before promoting to approved.", c.Title)
 		nid := "narrative/" + c.ID
 		assets = append(assets, Asset{
@@ -276,6 +279,14 @@ func ExportCandidateCatalog(opts Options) (Catalog, error) {
 		})
 	}
 
+	desc := "Auto-exported Groma C4 + Graphify EXTRACTED candidate catalog"
+	if len(assets) == 0 && len(extractedLines) > 0 {
+		assets = buildGraphifyFallbackAssets(rootAbs, repoName, systemID, extractedLines, ensureDomain)
+		if len(assets) > 0 {
+			desc = "Auto-exported Graphify EXTRACTED candidate catalog (cold-repo fallback without Groma C4)"
+		}
+	}
+
 	sort.Slice(domains, func(i, j int) bool { return domains[i].ID < domains[j].ID })
 	sort.Slice(assets, func(i, j int) bool { return assets[i].ID < assets[j].ID })
 
@@ -286,11 +297,91 @@ func ExportCandidateCatalog(opts Options) (Catalog, error) {
 		SourceSystemID:         systemID,
 		ReviewedSourceRevision: rev,
 		SourceRevisionState:    "reviewed",
-		Description:            "Auto-exported Groma C4 + Graphify EXTRACTED candidate catalog",
+		Description:            desc,
 		Communities:            communities,
 		Domains:                domains,
 		Assets:                 assets,
 	}, nil
+}
+
+func buildGraphifyFallbackAssets(rootAbs, repoName, systemID string, extractedLines map[string][]int, ensureDomain func(string, string)) []Asset {
+	paths := make([]string, 0, len(extractedLines))
+	for p := range extractedLines {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	var assets []Asset
+	seenIDs := make(map[string]bool, len(paths))
+	for _, norm := range paths {
+		lines := extractedLines[norm]
+		if len(lines) == 0 {
+			continue
+		}
+		maxLines, ok := fileLineCount(filepath.Join(rootAbs, filepath.FromSlash(norm)))
+		if !ok || maxLines < 1 {
+			continue
+		}
+		domID := graphifyDomainID(systemID, norm)
+		ensureDomain(domID, "graphify_directory")
+
+		assetID := sanitizeSlug(strings.TrimSuffix(norm, filepath.Ext(norm)))
+		if assetID == "" {
+			assetID = "asset"
+		}
+		for seenIDs[assetID] {
+			assetID += "-alt"
+		}
+		seenIDs[assetID] = true
+
+		startL, endL := boundsClamped(lines, maxLines)
+		nid := "narrative/" + assetID
+		dialogue := fmt.Sprintf("Cold-repo candidate from Graphify AST bounds (%s:%d-%d); confirm whether this file represents a workflow ingress, transition, gate, or helper before promoting.", norm, startL, endL)
+		assets = append(assets, Asset{
+			ID:        assetID,
+			Type:      "technology_asset",
+			Name:      norm,
+			DomainID:  domID,
+			Lifecycle: "candidate",
+			Narrative: &NarrativeContract{
+				NarrativeID:    &nid,
+				StatedPurpose:  fmt.Sprintf("Inspect and classify AST-grounded module %s inside %s.", norm, systemID),
+				Promise:        fmt.Sprintf("Source anchor %s:%d-%d holds real code symbols pending workflow narrative confirmation.", norm, startL, endL),
+				DialoguePrompt: &dialogue,
+			},
+			Sources: []Source{{
+				Repo:      repoName,
+				Path:      norm,
+				StartLine: startL,
+				EndLine:   endL,
+			}},
+		})
+	}
+	return assets
+}
+
+func graphifyDomainID(systemID, norm string) string {
+	dir := filepath.ToSlash(filepath.Dir(norm))
+	if dir == "." || dir == "" {
+		return systemID + "-root"
+	}
+	parts := strings.Split(dir, "/")
+	if len(parts) > 2 {
+		parts = parts[:2]
+	}
+	slug := sanitizeSlug(strings.Join(parts, "-"))
+	if slug == "" {
+		return systemID + "-core"
+	}
+	return slug
+}
+
+var slugNonAlnumRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+func sanitizeSlug(s string) string {
+	s = strings.ToLower(s)
+	s = slugNonAlnumRe.ReplaceAllString(s, "-")
+	return strings.Trim(s, "-")
 }
 
 func discoverSystemID(gromaSystemsDir, fallback string) string {
