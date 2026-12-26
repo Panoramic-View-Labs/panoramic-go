@@ -27,6 +27,16 @@ type OpenPairSummary struct {
 	Checkpoint string `json:"checkpoint"`
 }
 
+// FaultHotspot records an observed runtime error or exception grouped by code location.
+type FaultHotspot struct {
+	WorkflowID    string `json:"workflow_id"`
+	ErrorCode     string `json:"error_code,omitempty"`
+	ExceptionType string `json:"exception_type,omitempty"`
+	Filepath      string `json:"filepath,omitempty"`
+	Lineno        int    `json:"lineno,omitempty"`
+	Count         int    `json:"count"`
+}
+
 // FlowVarietyMetrics summarizes Ashby Requisite Variety, Little's Law WIP, and Hyrum edge coupling.
 type FlowVarietyMetrics struct {
 	ClosedPairs           int      `json:"closed_pairs"`
@@ -53,6 +63,7 @@ type Report struct {
 	ShadowEdges     []Edge             `json:"shadow_edges"`
 	OpenPairs       []OpenPairSummary  `json:"open_pairs"`
 	Interrupts      map[string]int     `json:"interrupts"`
+	FaultHotspots   []FaultHotspot     `json:"fault_hotspots,omitempty"`
 	FlowVariety     FlowVarietyMetrics `json:"flow_variety"`
 }
 
@@ -105,6 +116,13 @@ type rawEvent struct {
 	Interrupt *struct {
 		Kind string `json:"kind"`
 	} `json:"interrupt"`
+	Exception *struct {
+		Type string `json:"type"`
+	} `json:"exception"`
+	CodeLocation *struct {
+		Filepath string `json:"filepath"`
+		Lineno   int    `json:"lineno"`
+	} `json:"code_location"`
 	ErrorCode string `json:"error_code"`
 }
 
@@ -234,6 +252,11 @@ func Compute(opts Options) (Report, error) {
 	openPairs := make(map[string]OpenPairSummary)
 	closedPairs := make(map[string]bool)
 	interrupts := make(map[string]int)
+	type hotspotKey struct {
+		workflowID, errorCode, excType, filepath string
+		lineno                                   int
+	}
+	hotspotCounts := make(map[hotspotKey]int)
 	rolesObserved := make(map[string]bool)
 	cohortsObserved := make(map[string]bool)
 	traceContextLinked := 0
@@ -343,6 +366,27 @@ func Compute(opts Options) (Report, error) {
 			key := firstNonEmpty(ev.ErrorCode, role)
 			interrupts[key]++
 		}
+		if role == "error" || role == "exception" || ev.Exception != nil || ev.CodeLocation != nil {
+			var excType, fpath string
+			var lineno int
+			if ev.Exception != nil {
+				excType = strings.TrimSpace(ev.Exception.Type)
+			}
+			if ev.CodeLocation != nil {
+				fpath = strings.TrimSpace(ev.CodeLocation.Filepath)
+				lineno = ev.CodeLocation.Lineno
+			}
+			if role == "error" || role == "exception" || excType != "" || fpath != "" {
+				hk := hotspotKey{
+					workflowID: node,
+					errorCode:  strings.TrimSpace(ev.ErrorCode),
+					excType:    excType,
+					filepath:   fpath,
+					lineno:     lineno,
+				}
+				hotspotCounts[hk]++
+			}
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return Report{}, err
@@ -434,6 +478,28 @@ func Compute(opts Options) (Report, error) {
 	sort.Slice(rep.OpenPairs, func(i, j int) bool {
 		return rep.OpenPairs[i].PairID < rep.OpenPairs[j].PairID
 	})
+	for hk, cnt := range hotspotCounts {
+		rep.FaultHotspots = append(rep.FaultHotspots, FaultHotspot{
+			WorkflowID:    hk.workflowID,
+			ErrorCode:     hk.errorCode,
+			ExceptionType: hk.excType,
+			Filepath:      hk.filepath,
+			Lineno:        hk.lineno,
+			Count:         cnt,
+		})
+	}
+	sort.Slice(rep.FaultHotspots, func(i, j int) bool {
+		if rep.FaultHotspots[i].Count != rep.FaultHotspots[j].Count {
+			return rep.FaultHotspots[i].Count > rep.FaultHotspots[j].Count
+		}
+		if rep.FaultHotspots[i].WorkflowID != rep.FaultHotspots[j].WorkflowID {
+			return rep.FaultHotspots[i].WorkflowID < rep.FaultHotspots[j].WorkflowID
+		}
+		if rep.FaultHotspots[i].Filepath != rep.FaultHotspots[j].Filepath {
+			return rep.FaultHotspots[i].Filepath < rep.FaultHotspots[j].Filepath
+		}
+		return rep.FaultHotspots[i].Lineno < rep.FaultHotspots[j].Lineno
+	})
 	rep.FlowVariety = FlowVarietyMetrics{
 		ClosedPairs:           len(closedPairs),
 		OpenWIP:               len(openPairs),
@@ -483,6 +549,20 @@ func RemediationHints(rep Report) []string {
 	}
 	if len(rep.DeadBranches) > 0 {
 		hints = append(hints, "dead_branches: confirm cohort/flag activation or prune obsolete nodes from panoramic.catalog.v1")
+	}
+	for _, h := range rep.FaultHotspots {
+		loc := h.Filepath
+		if loc != "" && h.Lineno > 0 {
+			loc = fmt.Sprintf("%s:%d", loc, h.Lineno)
+		}
+		detail := firstNonEmpty(h.ErrorCode, "error")
+		if h.ExceptionType != "" {
+			detail += " (" + h.ExceptionType + ")"
+		}
+		if loc != "" {
+			detail += " at " + loc
+		}
+		hints = append(hints, fmt.Sprintf("fault_hotspot: %s %s (%dx)", h.WorkflowID, detail, h.Count))
 	}
 	return hints
 }

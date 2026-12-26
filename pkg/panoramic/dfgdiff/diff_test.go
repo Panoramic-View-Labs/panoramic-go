@@ -22,7 +22,7 @@ func TestComputeDetectsMatchedDeadShadowAndOpenPairs(t *testing.T) {
 }`
 	events := `{"match_id":"m1","qa_run_id":"q1","workflow_id":"match.lifecycle","node_id":"bootstrap","pair_id":"p-boot","role":"ingress"}
 {"match_id":"m1","qa_run_id":"q1","workflow_id":"turn.action","node_id":"bot.decision","pair_id":"p-turn","role":"ingress"}
-{"match_id":"m1","qa_run_id":"q1","workflow_id":"turn.action","node_id":"err.action_rejected","extensions":{"narrative_ref":"narrative/phalanx-validate-action"},"pair_id":"p-gate","role":"error"}
+{"match_id":"m1","qa_run_id":"q1","workflow_id":"turn.action","node_id":"err.action_rejected","extensions":{"narrative_ref":"narrative/phalanx-validate-action"},"pair_id":"p-gate","role":"error","error_code":"http_500","exception":{"type":"ActionView::Template::Error"},"code_location":{"filepath":"app/views/schedules/printable.html.haml","lineno":1}}
 {"match_id":"m1","qa_run_id":"q1","workflow_id":"combat.resolution","node_id":"engine.event","pair_id":"p-turn","role":"egress"}
 {"match_id":"m1","qa_run_id":"q1","workflow_id":"shadow.backfill","node_id":"backfill","pair_id":"p-shadow","role":"ingress"}
 `
@@ -59,8 +59,11 @@ func TestComputeDetectsMatchedDeadShadowAndOpenPairs(t *testing.T) {
 	if len(rep.FlowVariety.BoundaryRolesObserved) != 3 {
 		t.Fatalf("expected 3 distinct boundary roles (egress, error, ingress), got %#v", rep.FlowVariety.BoundaryRolesObserved)
 	}
+	if len(rep.FaultHotspots) != 1 || rep.FaultHotspots[0].Filepath != "app/views/schedules/printable.html.haml" || rep.FaultHotspots[0].Lineno != 1 {
+		t.Fatalf("expected FaultHotspots with code_location, got %#v", rep.FaultHotspots)
+	}
 	hints := RemediationHints(rep)
-	if len(hints) != 3 {
-		t.Fatalf("expected 3 actionable hints (open_pairs, hyrum_drift, dead_branches), got %#v", hints)
+	if len(hints) != 4 {
+		t.Fatalf("expected 4 actionable hints (open_pairs, hyrum_drift, dead_branches, fault_hotspot), got %#v", hints)
 	}
 }

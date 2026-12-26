@@ -17,6 +17,7 @@ import (
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/catalogexport"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/dfgdiff"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/gates"
+	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/logproject"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/otlpproject"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/pgingest"
 	"github.com/panoramicviewlabs/panoramic-go/pkg/panoramic/sweeper"
@@ -44,6 +45,10 @@ func main() {
 		}
 	case "otel-project":
 		if err := runOTelProject(os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "log-project":
+		if err := runLogProject(os.Args[2:]); err != nil {
 			fatal(err)
 		}
 	case "sweep":
@@ -83,6 +88,7 @@ Commands:
   gates           Emit Gates and Waits stamps (panoramic.gate.v1) from git/tool evidence
   ingest-pg       Load panoramic.event.v1 / panoramic.gate.v1 (or -otlp) into panoramic-pg
   otel-project    Project OTLP resourceSpans JSON/JSONL carrying panoramic.* to panoramic.event.v1
+  log-project     Project Rails or CLF access logs into validated panoramic.event.v1 JSONL
   sweep           Emit dead-man timeout interrupts for open ingress pairs older than -ttl
   catalog-export  Synthesize candidate panoramic.catalog.v1 from Groma C4 + Graphify AST
   diff            Diff static catalog / Groma flows against runtime JSONL DFG
@@ -525,10 +531,90 @@ func runDiff(args []string) error {
 			fmt.Printf("  open_pair:     %s (workflow=%s checkpoint=%s)\n", p.PairID, p.WorkflowID, p.Checkpoint)
 		}
 	}
+	if len(rep.FaultHotspots) > 0 {
+		for _, h := range rep.FaultHotspots {
+			loc := h.Filepath
+			if loc != "" && h.Lineno > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, h.Lineno)
+			}
+			fmt.Printf("  fault_hotspot: %s code=%s exc=%s loc=%s (%dx)\n",
+				h.WorkflowID, h.ErrorCode, h.ExceptionType, loc, h.Count)
+		}
+	}
 	for _, h := range dfgdiff.RemediationHints(rep) {
 		fmt.Printf("  fix_hint:      %s\n", h)
 	}
 	return nil
+}
+
+func runLogProject(args []string) error {
+	fs := flag.NewFlagSet("log-project", flag.ContinueOnError)
+	profile := fs.String("profile", "rails", "log parser profile (rails or clf)")
+	inPath := fs.String("in", "", "input log file (defaults to stdin)")
+	outPath := fs.String("out", "", "panoramic.event.v1 JSONL output path (defaults to stdout)")
+	service := fs.String("service", "app", "service.name field")
+	namespace := fs.String("namespace", "", "optional service.namespace")
+	env := fs.String("env", "", "optional service.environment")
+	rev := fs.String("revision", "", "optional service.revision")
+	cohort := fs.String("cohort", "control", "cohort (control or operational)")
+	journey := fs.String("journey", "log-oracle", "journey_id / run_id for projected batch")
+	mapPath := fs.String("map", "", "optional JSON file mapping controller/path prefixes to workflow_id")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var wfMap map[string]string
+	if strings.TrimSpace(*mapPath) != "" {
+		rawMap, err := os.ReadFile(*mapPath)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(rawMap, &wfMap); err != nil {
+			return fmt.Errorf("parse -map %s: %w", *mapPath, err)
+		}
+	}
+
+	var reader io.Reader = os.Stdin
+	if strings.TrimSpace(*inPath) != "" {
+		f, err := os.Open(*inPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		reader = f
+	}
+
+	evs, err := logproject.Project(reader, logproject.Options{
+		Profile:     *profile,
+		ServiceName: *service,
+		Namespace:   *namespace,
+		Environment: *env,
+		Revision:    *rev,
+		Cohort:      *cohort,
+		JourneyID:   *journey,
+		WorkflowMap: wfMap,
+	})
+	if err != nil {
+		return err
+	}
+
+	var buf bytes.Buffer
+	for _, ev := range evs {
+		line, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	if strings.TrimSpace(*outPath) != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(*outPath, buf.Bytes(), 0o644)
+	}
+	_, err = os.Stdout.Write(buf.Bytes())
+	return err
 }
 
 func runEnv(args []string) error {
